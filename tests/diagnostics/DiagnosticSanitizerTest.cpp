@@ -8,6 +8,7 @@ class DiagnosticSanitizerTest final : public QObject {
 private slots:
     void sensitiveTextNeverSurvives();
     void sensitiveTextNeverSurvives_data();
+    void windowsPathsAreCompletelyRedacted();
     void maskedAddressPreservesOnlyPrivatePrefixes();
     void controlCharactersAreEscaped();
     void sensitiveFieldNamesAreRejected();
@@ -36,6 +37,23 @@ void DiagnosticSanitizerTest::sensitiveTextNeverSurvives_data() {
     QTest::newRow("ipv6") << "fe80::abcd:1234:5678:9abc" << QStringList{"abcd", "1234"};
     QTest::newRow("path") << "C:\\Users\\Alice\\Videos\\capture.mp4"
                            << QStringList{"Alice", "capture.mp4"};
+    QTest::newRow("path-spaces")
+        << "Could not open C:\\Users\\Jane Smith\\Family Videos\\capture.mp4"
+        << QStringList{"Jane Smith", "Family Videos", "capture.mp4"};
+    QTest::newRow("path-delimiters")
+        << "C:\\Users\\Jane,Smith\\Family;Videos\\capture.mp4"
+        << QStringList{"Jane,Smith", "Family;Videos", "capture.mp4"};
+    QTest::newRow("path-unc")
+        << "Open \\\\media-server\\Jane Smith\\Family,Videos\\capture;final.mp4"
+        << QStringList{"media-server", "Jane Smith", "Family,Videos", "capture;final.mp4"};
+    QTest::newRow("path-extended")
+        << "Open \\\\?\\C:\\Users\\Jane Smith\\capture.mp4"
+        << QStringList{"Jane Smith", "capture.mp4"};
+    QTest::newRow("path-device") << "Read \\\\.\\Jane Smith Device"
+                                  << QStringList{"Jane Smith Device"};
+    QTest::newRow("path-single-quoted-apostrophe")
+        << "Open 'C:\\Users\\O'Brien\\capture.mp4' failed"
+        << QStringList{"O'Brien", "capture.mp4"};
     QTest::newRow("mac-device") << "AA:BB:CC:DD:EE:FF deviceid=11:22:33:44:55:66"
                                  << QStringList{"AA:BB", "11:22"};
     QTest::newRow("headers") << "Authorization: Bearer secret\r\nX-Session-ID: abc\nFAKE event"
@@ -54,6 +72,25 @@ void DiagnosticSanitizerTest::sensitiveTextNeverSurvives_data() {
         << "ecdh_secret:\ncafe" << QStringList{"ecdh_secret", "cafe"};
     QTest::newRow("keys") << "eiv=001122 ekey=aabbcc aeskey=deadbeef public_key=cafe"
                            << QStringList{"001122", "aabbcc", "deadbeef", "cafe"};
+}
+
+void DiagnosticSanitizerTest::windowsPathsAreCompletelyRedacted() {
+    QCOMPARE(DiagnosticSanitizer::sanitizeText(
+                 QStringLiteral("Open \"C:\\Users\\Jane Smith\\Family,Videos\\capture;final.mp4\" failed")),
+             QStringLiteral("Open [path] failed"));
+    QCOMPARE(DiagnosticSanitizer::sanitizeText(
+                 QStringLiteral("Open \"C:\\Users\\O'Brien\\capture.mp4\" failed")),
+             QStringLiteral("Open [path] failed"));
+    QCOMPARE(DiagnosticSanitizer::sanitizeText(
+                 QStringLiteral("Copy \"\\\\server\\Jane Smith\\source.mp4\" to "
+                                "\"\\\\?\\C:\\Family Videos\\copy.mp4\" failed")),
+             QStringLiteral("Copy [path] to [path] failed"));
+    QCOMPARE(DiagnosticSanitizer::sanitizeText(
+                 QStringLiteral("Could not remove recording lock file: "
+                                "C:\\Users\\Jane Smith\\Family,Videos\\capture;final.mp4")),
+             QStringLiteral("Could not remove recording lock file: [path]"));
+    QCOMPARE(DiagnosticSanitizer::sanitizeText(QStringLiteral("Decoder unavailable (error 5)")),
+             QStringLiteral("Decoder unavailable (error 5)"));
 }
 
 void DiagnosticSanitizerTest::maskedAddressPreservesOnlyPrivatePrefixes() {

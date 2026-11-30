@@ -92,8 +92,10 @@ QString DiagnosticSanitizer::sanitizeText(QStringView value) {
         return QStringLiteral("[redacted_multiline]");
     }
 
-    static const QRegularExpression path(
-        QStringLiteral(R"((?:[A-Za-z]:[\\/]|\\\\)[^\s,;]*)"));
+    static const QRegularExpression quotedPath(
+        QStringLiteral(R"("(?:[A-Za-z]:[\\/]|\\\\)[^\r\n]*?")"));
+    static const QRegularExpression unquotedPath(
+        QStringLiteral(R"((?:[A-Za-z]:[\\/]|\\\\)[^\r\n]*)"));
     static const QRegularExpression mac(
         QStringLiteral(R"(\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b)"));
     static const QRegularExpression headerValue(
@@ -106,7 +108,10 @@ QString DiagnosticSanitizer::sanitizeText(QStringView value) {
         QStringLiteral(R"((?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f:]+(?![0-9A-Fa-f:]))"));
     static const QRegularExpression ipv4(QStringLiteral(R"(\b(?:\d{1,3}\.){3}\d{1,3}\b)"));
 
-    text.replace(path, QStringLiteral("[path]"));
+    text.replace(quotedPath, QStringLiteral("[path]"));
+    // Spaces, commas, and semicolons are valid in Windows paths. Without a
+    // closing quote there is no reliable boundary before the end of the line.
+    text.replace(unquotedPath, QStringLiteral("[path]"));
     text.replace(mac, QStringLiteral("[mac]"));
     text = replaceAddresses(text, ipv6, 64);
     text = replaceAddresses(text, ipv4, 24);

@@ -83,6 +83,7 @@ class QtDiagnosticMessageBridgeTest final : public QObject {
 
 private slots:
     void bridgeSanitizesAndRestoresPreviousHandler();
+    void bridgeRemovesDelimitedWindowsPath();
     void concurrentDefaultForwardingKeepsEveryEligibleMessage();
     void teardownWaitsForForwardedHandler();
     void qtMessageOutputUsesInstalledHandler();
@@ -108,6 +109,22 @@ void QtDiagnosticMessageBridgeTest::bridgeSanitizesAndRestoresPreviousHandler() 
     QVERIFY(sink.events.first().flushImmediately);
     QVERIFY(!sink.events.first().fields.value("message").contains("192.168.1.55"));
     QVERIFY(!sink.events.first().fields.value("message").contains("secret"));
+}
+
+void QtDiagnosticMessageBridgeTest::bridgeRemovesDelimitedWindowsPath() {
+    CollectingSink sink;
+    const auto original = qInstallMessageHandler(observingPreviousHandler);
+    {
+        QtDiagnosticMessageBridge bridge(&sink);
+        qWarning().noquote()
+            << "Could not remove recording lock file: "
+               "C:\\Users\\Jane Smith\\Family,Videos\\capture;final.mp4";
+    }
+    qInstallMessageHandler(original);
+
+    QCOMPARE(sink.events.size(), 1);
+    QCOMPARE(sink.events.first().fields.value("message"),
+             QString("Could not remove recording lock file: [path]"));
 }
 
 void QtDiagnosticMessageBridgeTest::concurrentDefaultForwardingKeepsEveryEligibleMessage() {
