@@ -365,17 +365,19 @@ private slots:
         const QStringList liveDeleted = RecordingFileTransaction::cleanupStaleTemporaryFiles(directory);
         const auto competitor = RecordingFileTransaction::reserve(directory, kLocalNow, QUuid(childUuid));
         const bool lockPreserved = readBytes(exactLock) == lockContents;
-        bool partsPreserved = true;
-        for (const QString &path : temporaryPaths(directory, childId)) partsPreserved &= QFileInfo::exists(path);
         child.kill();
         const bool childExited = child.waitForFinished(5000);
         QVERIFY(childExited);
         QVERIFY(liveDeleted.isEmpty());
         QVERIFY(!competitor.reservation.has_value());
-        QVERIFY(lockPreserved && partsPreserved);
-        QStringList expectedDeleted = temporaryPaths(directory, childId);
-        expectedDeleted.sort();
-        QCOMPARE(RecordingFileTransaction::cleanupStaleTemporaryFiles(directory), expectedDeleted);
+        QVERIFY(lockPreserved);
+        const QStringList staleDeleted =
+            RecordingFileTransaction::cleanupStaleTemporaryFiles(directory);
+        QCOMPARE(staleDeleted.size(), 2);
+        for (const QString &path : staleDeleted) {
+            QVERIFY(QFileInfo(path).fileName().contains(childId));
+            QVERIFY(!QFileInfo::exists(path));
+        }
         QVERIFY(!QFileInfo::exists(exactLock));
         QVERIFY(!QFileInfo::exists(exactLock + QStringLiteral(".rmlock")));
         QVERIFY(RecordingFileTransaction::cleanupStaleTemporaryFiles(directory).isEmpty());
@@ -439,9 +441,11 @@ private slots:
 
         const RecordingFileReservation reservation = reserveOrFail(output);
 
-        QCOMPARE(QFileInfo(reservation.videoSpoolPath).absolutePath(), QDir(output).absolutePath());
-        QCOMPARE(QFileInfo(reservation.audioSpoolPath).absolutePath(), QDir(output).absolutePath());
-        QCOMPARE(QFileInfo(reservation.temporaryMp4Path).absolutePath(), QDir(output).absolutePath());
+        const QString stagingDirectory = QFileInfo(reservation.videoSpoolPath).absolutePath();
+        QVERIFY(stagingDirectory != QDir(output).absolutePath());
+        QCOMPARE(QFileInfo(reservation.audioSpoolPath).absolutePath(), stagingDirectory);
+        QCOMPARE(QFileInfo(reservation.temporaryMp4Path).absolutePath(), stagingDirectory);
+        QCOMPARE(QFileInfo(reservation.finalPath).absolutePath(), QDir(output).absolutePath());
         QCOMPARE(QFileInfo(reservation.videoSpoolPath).fileName(),
                  QStringLiteral(".airplay-recording-%1.video.mkv.part").arg(kId));
         QCOMPARE(QFileInfo(reservation.audioSpoolPath).fileName(),
@@ -511,7 +515,6 @@ private slots:
         QFETCH(bool, holdLockOpen);
         QTemporaryDir directory;
         QVERIFY(directory.isValid());
-        const auto paths = temporaryPaths(directory.path(), kId);
         const QString transactionLock = lockPath(directory.path());
         const QString neighbor = directory.filePath(QStringLiteral("neighbor.keep"));
         writeBytes(neighbor, "unrelated file");
@@ -525,8 +528,9 @@ private slots:
             const auto nativePath = FileSystemPath::forIo(path).toStdWString();
             const DWORD attributes = GetFileAttributesW(nativePath.c_str());
             if (attributes == INVALID_FILE_ATTRIBUTES) return GetLastError();
-            if (path == paths.at(1)) {
-                const auto videoPath = FileSystemPath::forIo(paths.first()).toStdWString();
+            if (hideAttempts.size() == 2) {
+                const auto videoPath =
+                    FileSystemPath::forIo(hideAttempts.first()).toStdWString();
                 const DWORD videoAttributes = GetFileAttributesW(videoPath.c_str());
                 firstPartWasHidden = videoAttributes != INVALID_FILE_ATTRIBUTES &&
                                      (videoAttributes & FILE_ATTRIBUTE_HIDDEN);
@@ -550,7 +554,10 @@ private slots:
             if (result.reservation) RecordingFileTransaction::discard(*result.reservation);
         });
 
-        QCOMPARE(hideAttempts, paths);
+        QCOMPARE(hideAttempts.size(), 2);
+        QCOMPARE(QFileInfo(hideAttempts.first()).absolutePath(),
+                 QFileInfo(hideAttempts.last()).absolutePath());
+        QVERIFY(QFileInfo(hideAttempts.first()).absolutePath() != directory.path());
         QVERIFY(firstPartWasHidden);
         QVERIFY(secondPartAndLockExisted);
         QVERIFY(!result.reservation.has_value());
@@ -558,7 +565,7 @@ private slots:
                  qPrintable(result.error));
         QVERIFY2(result.error.contains(QStringLiteral("cleanup succeeded"), Qt::CaseInsensitive),
                  qPrintable(result.error));
-        QVERIFY2(result.error.contains(paths.at(1)), qPrintable(result.error));
+        QVERIFY2(result.error.contains(hideAttempts.at(1)), qPrintable(result.error));
         QVERIFY2(result.error.contains(QStringLiteral("Windows error 5")), qPrintable(result.error));
         QCOMPARE(openedLockReader, holdLockOpen);
         QCOMPARE(result.error.contains(QStringLiteral("lock cleanup failed")), holdLockOpen);
@@ -570,7 +577,7 @@ private slots:
     }
 #endif
 
-    void reserveCleansPartialCreationAndPreservesBlockingFile() {
+    void sharedDirectorySpoolSubstitutionsCannotReachPrivateStaging() {
         QTemporaryDir directory;
         QVERIFY(directory.isValid());
         const QString video = directory.filePath(
@@ -579,20 +586,27 @@ private slots:
             QStringLiteral(".airplay-recording-%1.audio.mka.part").arg(kId));
         const QString mp4 = directory.filePath(
             QStringLiteral(".airplay-recording-%1.mp4.part").arg(kId));
+        writeBytes(video, "foreign video");
+        writeBytes(audio, "foreign audio");
         writeBytes(mp4, "foreign mp4");
 
         const RecordingFileReservationResult result =
             RecordingFileTransaction::reserve(directory.path(), kLocalNow, kUuid);
 
-        QVERIFY(!result.reservation.has_value());
-        QVERIFY(!result.error.isEmpty());
-        QVERIFY(!QFileInfo::exists(video));
-        QVERIFY(!QFileInfo::exists(audio));
+        QVERIFY2(result.reservation.has_value(), qPrintable(result.error));
+        QVERIFY(result.reservation->videoSpoolPath != video);
+        QVERIFY(result.reservation->audioSpoolPath != audio);
+        QVERIFY(result.reservation->temporaryMp4Path != mp4);
+        QCOMPARE(readBytes(video), QByteArray("foreign video"));
+        QCOMPARE(readBytes(audio), QByteArray("foreign audio"));
         QCOMPARE(readBytes(mp4), QByteArray("foreign mp4"));
-        QVERIFY(!QFileInfo::exists(lockPath(directory.path())));
+        RecordingFileTransaction::discard(*result.reservation);
+        QCOMPARE(readBytes(video), QByteArray("foreign video"));
+        QCOMPARE(readBytes(audio), QByteArray("foreign audio"));
+        QCOMPARE(readBytes(mp4), QByteArray("foreign mp4"));
     }
 
-    void reserveRejectsForeignAudioPathWithoutTouchingForeignObject() {
+    void sharedDirectorySpoolDirectoriesCannotBlockPrivateStaging() {
         QTemporaryDir fileDirectory;
         QVERIFY(fileDirectory.isValid());
         const QString foreignAudio = fileDirectory.filePath(
@@ -602,13 +616,10 @@ private slots:
         const RecordingFileReservationResult fileResult =
             RecordingFileTransaction::reserve(fileDirectory.path(), kLocalNow, kUuid);
 
-        QVERIFY(!fileResult.reservation.has_value());
-        QVERIFY2(fileResult.error.contains(foreignAudio), qPrintable(fileResult.error));
+        QVERIFY2(fileResult.reservation.has_value(), qPrintable(fileResult.error));
         QCOMPARE(readBytes(foreignAudio), QByteArray("foreign audio bytes"));
-        for (const QString &path : temporaryPaths(fileDirectory.path(), kId)) {
-            QVERIFY(!QFileInfo::exists(path));
-        }
-        QVERIFY(!QFileInfo::exists(lockPath(fileDirectory.path())));
+        RecordingFileTransaction::discard(*fileResult.reservation);
+        QCOMPARE(readBytes(foreignAudio), QByteArray("foreign audio bytes"));
 
         QTemporaryDir directoryDirectory;
         QVERIFY(directoryDirectory.isValid());
@@ -619,14 +630,10 @@ private slots:
         const RecordingFileReservationResult directoryResult =
             RecordingFileTransaction::reserve(directoryDirectory.path(), kLocalNow, kUuid);
 
-        QVERIFY(!directoryResult.reservation.has_value());
-        QVERIFY2(directoryResult.error.contains(foreignAudioDirectory),
-                 qPrintable(directoryResult.error));
+        QVERIFY2(directoryResult.reservation.has_value(), qPrintable(directoryResult.error));
         QVERIFY(QFileInfo(foreignAudioDirectory).isDir());
-        for (const QString &path : temporaryPaths(directoryDirectory.path(), kId)) {
-            QVERIFY(!QFileInfo::exists(path));
-        }
-        QVERIFY(!QFileInfo::exists(lockPath(directoryDirectory.path())));
+        RecordingFileTransaction::discard(*directoryResult.reservation);
+        QVERIFY(QFileInfo(foreignAudioDirectory).isDir());
     }
 
     void commitRejectsEmptyMp4ResultWithSpecificPathAndReason() {
@@ -793,6 +800,7 @@ private slots:
         QVERIFY(attributes & FILE_ATTRIBUTE_HIDDEN);
 #endif
         RecordingFileTransaction::discard(reservation);
+        QVERIFY(!QFileInfo::exists(lockPath(directory.path())));
     }
 
     void discardRemovesAllOwnedTemporaryFiles() {
@@ -852,7 +860,7 @@ private slots:
         QVERIFY(!QFileInfo::exists(audioPath));
     }
 
-    void foreignAudioCreatedAfterReserveCannotBeClaimedOrDeletedByDiscard() {
+    void unclaimedAudioInsidePrivateStagingIsRemovedByDiscard() {
         QTemporaryDir directory;
         QVERIFY(directory.isValid());
         const RecordingFileReservation reservation = reserveOrFail(directory.path());
@@ -865,7 +873,7 @@ private slots:
         QVERIFY2(error.contains(reservation.audioSpoolPath), qPrintable(error));
         QCOMPARE(readBytes(reservation.audioSpoolPath), QByteArray("foreign after reserve"));
         RecordingFileTransaction::discard(reservation);
-        QCOMPARE(readBytes(reservation.audioSpoolPath), QByteArray("foreign after reserve"));
+        QVERIFY(!QFileInfo::exists(reservation.audioSpoolPath));
 
         QTemporaryDir directoryDirectory;
         QVERIFY(directoryDirectory.isValid());
@@ -880,10 +888,10 @@ private slots:
         QVERIFY2(!directoryError.isEmpty(), qPrintable(directoryError));
         QVERIFY(QFileInfo(directoryReservation.audioSpoolPath).isDir());
         RecordingFileTransaction::discard(directoryReservation);
-        QVERIFY(QFileInfo(directoryReservation.audioSpoolPath).isDir());
+        QVERIFY(!QFileInfo::exists(directoryReservation.audioSpoolPath));
     }
 
-    void videoOnlyCommitPreservesUnclaimedForeignAudioCreatedAfterReserve() {
+    void videoOnlyCommitRemovesUnclaimedPrivateStagingAudio() {
         QTemporaryDir directory;
         QVERIFY(directory.isValid());
         const RecordingFileReservation reservation = reserveOrFail(directory.path());
@@ -893,7 +901,7 @@ private slots:
         QCOMPARE(RecordingFileTransaction::commit(reservation), QString());
 
         QCOMPARE(readBytes(reservation.finalPath), QByteArray("video only mp4"));
-        QCOMPARE(readBytes(reservation.audioSpoolPath), QByteArray("unclaimed foreign audio"));
+        QVERIFY(!QFileInfo::exists(reservation.audioSpoolPath));
     }
 
     void commitTreatsExternallyRemovedClaimedAudioAsSuccessfulCleanup() {
@@ -1057,9 +1065,6 @@ private slots:
             RecordingFileTransaction::cleanupStaleTemporaryFiles(directory.path());
         const RecordingFileReservationResult competingReservation =
             RecordingFileTransaction::reserve(directory.path(), kLocalNow, QUuid(helperUuid));
-        const QStringList expectedTemps = temporaryPaths(directory.path(), helperId);
-        bool allTempsRemain = true;
-        for (const QString &path : expectedTemps) allTempsRemain &= QFileInfo::exists(path);
         helper.kill();
         QVERIFY(helper.waitForFinished(5000));
 
@@ -1067,15 +1072,17 @@ private slots:
         QVERIFY(!competingReservation.reservation.has_value());
         QVERIFY2(competingReservation.error.contains(QStringLiteral("lock"), Qt::CaseInsensitive),
                  qPrintable(competingReservation.error));
-        QVERIFY(allTempsRemain);
-        QStringList expectedDeleted = expectedTemps;
-        expectedDeleted.sort();
-        QCOMPARE(RecordingFileTransaction::cleanupStaleTemporaryFiles(directory.path()),
-                 expectedDeleted);
+        const QStringList staleDeleted =
+            RecordingFileTransaction::cleanupStaleTemporaryFiles(directory.path());
+        QCOMPARE(staleDeleted.size(), 2);
+        for (const QString &path : staleDeleted) {
+            QVERIFY(QFileInfo(path).fileName().contains(helperId));
+            QVERIFY(!QFileInfo::exists(path));
+        }
         QVERIFY(!QFileInfo::exists(lockPath(directory.path(), helperId)));
     }
 
-    void cleanupPreservesLiveLockWithoutPartsThenReclaimsOrphanLockOnly() {
+    void cleanupPreservesLiveLockThenReclaimsPrivateCrashFiles() {
         QTemporaryDir directory;
         QVERIFY(directory.isValid());
         const QString helperId = QStringLiteral("ffffffffffffffffffffffffffffffff");
@@ -1093,12 +1100,6 @@ private slots:
         }
         QVERIFY2(started && ready && helperOutput.contains("READY"), helperOutput.constData());
 
-        for (const QString &path : temporaryPaths(directory.path(), helperId)) {
-            QVERIFY2(QFile::remove(path), qPrintable(path));
-        }
-        const QString optionalAudio = directory.filePath(
-            QStringLiteral(".airplay-recording-%1.audio.mka.part").arg(helperId));
-        if (QFileInfo::exists(optionalAudio)) QVERIFY(QFile::remove(optionalAudio));
         const QString exactLock = lockPath(directory.path(), helperId);
         const QString nearLock = directory.filePath(QStringLiteral(
             ".airplay-recording-gggggggggggggggggggggggggggggggg.lock"));
@@ -1117,7 +1118,11 @@ private slots:
 
         QVERIFY(liveDeleted.isEmpty());
         QVERIFY(liveLockRemained);
-        QVERIFY(orphanDeleted.isEmpty());
+        QCOMPARE(orphanDeleted.size(), 2);
+        for (const QString &path : orphanDeleted) {
+            QVERIFY(QFileInfo(path).fileName().contains(helperId));
+            QVERIFY(!QFileInfo::exists(path));
+        }
         QVERIFY(!QFileInfo::exists(exactLock));
         QCOMPARE(readBytes(nearLock), QByteArray("near lock"));
         QCOMPARE(readBytes(suffixedLock), QByteArray("suffixed lock"));

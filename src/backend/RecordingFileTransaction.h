@@ -13,6 +13,7 @@ struct RecordingFileReservation {
     QString audioSpoolPath;
     QString temporaryMp4Path;
     QString finalPath;
+    QString outputLockPath;
 };
 
 struct RecordingFileReservationResult {
