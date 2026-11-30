@@ -63,6 +63,10 @@ AirPlay Issue #11 changes:
   datagram matrix reproduced WSAEINVAL (10022) whenever IPv4 per-packet hop limit
   was provided, independently of interface/source selection; IPv6 accepts it.
   The simulated Windows boundary rejects that same IPv4 combination.
+- DNS name decoding enforces the 255-octet protocol limit and bounded pointer
+  traversal. Whole-message limits on decoded name bytes, parser work and entry
+  counts prevent compressed questions from amplifying one datagram into
+  disproportionate retained state while preserving ordinary compressed names.
 - `transportEvent` distinguishes accepted UDP writes from errors. No delivery
   acknowledgement is implied. The application forwards these events to its
   existing opt-in diagnostic sink.

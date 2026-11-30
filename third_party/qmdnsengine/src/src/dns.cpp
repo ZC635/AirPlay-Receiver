@@ -34,6 +34,42 @@
 namespace QMdnsEngine
 {
 
+namespace
+{
+
+constexpr int MaximumDnsMessageBytes = 65535;
+constexpr quint16 MaximumExpandedNameBytes = 255;
+constexpr quint16 MaximumNameSteps = 256;
+constexpr quint32 MaximumMessageExpandedNameBytes = 64 * 1024;
+constexpr quint32 MaximumMessageNameSteps = 64 * 1024;
+constexpr quint32 MaximumMessageEntries = 4096;
+
+struct ParseBudget
+{
+    bool consumeExpandedNameBytes(quint32 bytes)
+    {
+        if (bytes > MaximumMessageExpandedNameBytes - expandedNameBytes) {
+            return false;
+        }
+        expandedNameBytes += bytes;
+        return true;
+    }
+
+    bool consumeNameStep()
+    {
+        if (nameSteps == MaximumMessageNameSteps) {
+            return false;
+        }
+        ++nameSteps;
+        return true;
+    }
+
+    quint32 expandedNameBytes = 0;
+    quint32 nameSteps = 0;
+};
+
+}
+
 template<class T>
 bool parseInteger(const QByteArray &packet, quint16 &offset, T &value)
 {
@@ -53,27 +89,47 @@ void writeInteger(QByteArray &packet, quint16 &offset, T value)
     offset += sizeof(T);
 }
 
-bool parseName(const QByteArray &packet, quint16 &offset, QByteArray &name)
+namespace
+{
+
+bool parseNameBounded(const QByteArray &packet, quint16 &offset, QByteArray &name,
+                      ParseBudget &budget)
 {
     quint16 offsetEnd = 0;
     quint16 offsetPtr = offset;
+    quint16 expandedNameBytes = 0;
+    quint16 nameSteps = 0;
     forever {
+        if (nameSteps == MaximumNameSteps || !budget.consumeNameStep()) {
+            return false;
+        }
+        ++nameSteps;
         quint8 nBytes;
         if (!parseInteger<quint8>(packet, offset, nBytes)) {
             return false;
         }
         if (!nBytes) {
+            if (expandedNameBytes == MaximumExpandedNameBytes ||
+                    !budget.consumeExpandedNameBytes(1)) {
+                return false;
+            }
             break;
         }
         switch (nBytes & 0xc0) {
         case 0x00:
-            if (offset + nBytes > packet.length()) {
+        {
+            const quint16 labelBytes = static_cast<quint16>(nBytes) + 1;
+            if (labelBytes > MaximumExpandedNameBytes - expandedNameBytes ||
+                    !budget.consumeExpandedNameBytes(labelBytes) ||
+                    offset + nBytes > packet.length()) {
                 return false;  // length exceeds message
             }
+            expandedNameBytes += labelBytes;
             name.append(packet.mid(offset, nBytes));
             name.append('.');
             offset += nBytes;
             break;
+        }
         case 0xc0:
         {
             quint8 nBytes2;
@@ -102,6 +158,14 @@ bool parseName(const QByteArray &packet, quint16 &offset, QByteArray &name)
     return true;
 }
 
+}
+
+bool parseName(const QByteArray &packet, quint16 &offset, QByteArray &name)
+{
+    ParseBudget budget;
+    return parseNameBounded(packet, offset, name, budget);
+}
+
 void writeName(QByteArray &packet, quint16 &offset, const QByteArray &name, QMap<QByteArray, quint16> &nameMap)
 {
     QByteArray fragment = name;
@@ -126,12 +190,16 @@ void writeName(QByteArray &packet, quint16 &offset, const QByteArray &name, QMap
     writeInteger<quint8>(packet, offset, 0);
 }
 
-bool parseRecord(const QByteArray &packet, quint16 &offset, Record &record)
+namespace
+{
+
+bool parseRecordBounded(const QByteArray &packet, quint16 &offset, Record &record,
+                        ParseBudget &budget)
 {
     QByteArray name;
     quint16 type, class_, dataLen;
     quint32 ttl;
-    if (!parseName(packet, offset, name) ||
+    if (!parseNameBounded(packet, offset, name, budget) ||
             !parseInteger<quint16>(packet, offset, type) ||
             !parseInteger<quint16>(packet, offset, class_) ||
             !parseInteger<quint32>(packet, offset, ttl) ||
@@ -168,7 +236,7 @@ bool parseRecord(const QByteArray &packet, quint16 &offset, Record &record)
         QByteArray nextDomainName;
         quint8 number;
         quint8 length;
-        if (!parseName(packet, offset, nextDomainName) ||
+        if (!parseNameBounded(packet, offset, nextDomainName, budget) ||
                 !parseInteger<quint8>(packet, offset, number) ||
                 !parseInteger<quint8>(packet, offset, length) ||
                 number != 0 ||
@@ -185,7 +253,7 @@ bool parseRecord(const QByteArray &packet, quint16 &offset, Record &record)
     case PTR:
     {
         QByteArray target;
-        if (!parseName(packet, offset, target)) {
+        if (!parseNameBounded(packet, offset, target, budget)) {
             return false;
         }
         record.setTarget(target);
@@ -198,7 +266,7 @@ bool parseRecord(const QByteArray &packet, quint16 &offset, Record &record)
         if (!parseInteger<quint16>(packet, offset, priority) ||
                 !parseInteger<quint16>(packet, offset, weight) ||
                 !parseInteger<quint16>(packet, offset, port) ||
-                !parseName(packet, offset, target)) {
+                !parseNameBounded(packet, offset, target, budget)) {
             return false;
         }
         record.setPriority(priority);
@@ -235,6 +303,14 @@ bool parseRecord(const QByteArray &packet, quint16 &offset, Record &record)
         break;
     }
     return true;
+}
+
+}
+
+bool parseRecord(const QByteArray &packet, quint16 &offset, Record &record)
+{
+    ParseBudget budget;
+    return parseRecordBounded(packet, offset, record, budget);
 }
 
 void writeRecord(QByteArray &packet, quint16 &offset, Record &record, QMap<QByteArray, quint16> &nameMap)
@@ -297,6 +373,9 @@ void writeRecord(QByteArray &packet, quint16 &offset, Record &record, QMap<QByte
 
 bool fromPacket(const QByteArray &packet, Message &message)
 {
+    if (packet.length() > MaximumDnsMessageBytes) {
+        return false;
+    }
     quint16 offset = 0;
     quint16 transactionId, flags, nQuestion, nAnswer, nAuthority, nAdditional;
     if (!parseInteger<quint16>(packet, offset, transactionId) ||
@@ -307,13 +386,22 @@ bool fromPacket(const QByteArray &packet, Message &message)
             !parseInteger<quint16>(packet, offset, nAdditional)) {
         return false;
     }
+    const quint32 nRecord = static_cast<quint32>(nAnswer) + nAuthority + nAdditional;
+    const quint32 nEntry = static_cast<quint32>(nQuestion) + nRecord;
+    const quint64 minimumBodyBytes = static_cast<quint64>(nQuestion) * 5 +
+        static_cast<quint64>(nRecord) * 11;
+    if (nEntry > MaximumMessageEntries ||
+            minimumBodyBytes > static_cast<quint64>(packet.length() - offset)) {
+        return false;
+    }
+    ParseBudget budget;
     message.setTransactionId(transactionId);
     message.setResponse(flags & 0x8400);
     message.setTruncated(flags & 0x0200);
     for (int i = 0; i < nQuestion; ++i) {
         QByteArray name;
         quint16 type, class_;
-        if (!parseName(packet, offset, name) ||
+        if (!parseNameBounded(packet, offset, name, budget) ||
                 !parseInteger<quint16>(packet, offset, type) ||
                 !parseInteger<quint16>(packet, offset, class_)) {
             return false;
@@ -324,10 +412,9 @@ bool fromPacket(const QByteArray &packet, Message &message)
         query.setUnicastResponse(class_ & 0x8000);
         message.addQuery(query);
     }
-    quint16 nRecord = nAnswer + nAuthority + nAdditional;
-    for (int i = 0; i < nRecord; ++i) {
+    for (quint32 i = 0; i < nRecord; ++i) {
         Record record;
-        if (!parseRecord(packet, offset, record)) {
+        if (!parseRecordBounded(packet, offset, record, budget)) {
             return false;
         }
         message.addRecord(record);
