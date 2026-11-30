@@ -696,6 +696,11 @@ void GstRecordingPipelineTest::videoGraphUsesRequiredCapsAndEncoderUnits()
     gst_sample_unref(first);
 
     QVERIFY(observations.contains(QStringLiteral("video-appsrc:caps=video/x-raw,format=RGBA,width=640,height=360,framerate=30/1,pixel-aspect-ratio=1/1")));
+    QVERIFY(observations.contains(QStringLiteral("video-appsrc:block=false")));
+    QVERIFY(observations.contains(QStringLiteral("video-appsrc:leaky-type=downstream")));
+    QVERIFY(observations.contains(QStringLiteral("video-appsrc:max-bytes=67108864")));
+    QVERIFY(observations.contains(QStringLiteral("video-appsrc:max-buffers=8")));
+    QVERIFY(observations.contains(QStringLiteral("video-appsrc:max-time=1000000000")));
     QVERIFY(observations.contains(QStringLiteral("openh264enc:bitrate=4000000")));
     QVERIFY(observations.contains(QStringLiteral("openh264enc:rate-control=bitrate")));
     QVERIFY(observations.contains(QStringLiteral("openh264enc:usage-type=screen")));
@@ -820,6 +825,11 @@ void GstRecordingPipelineTest::lateAudioCreatesClaimedHiddenSpoolAndPreservesOff
     QVERIFY(created.contains(QStringLiteral("avenc_aac")));
     QVERIFY(!created.contains(QStringLiteral("mp4mux")));
     QVERIFY(observations.contains(QStringLiteral("avenc_aac:bitrate=192000")));
+    QVERIFY(observations.contains(QStringLiteral("audio-appsrc:block=false")));
+    QVERIFY(observations.contains(QStringLiteral("audio-appsrc:leaky-type=downstream")));
+    QVERIFY(observations.contains(QStringLiteral("audio-appsrc:max-bytes=4194304")));
+    QVERIFY(observations.contains(QStringLiteral("audio-appsrc:max-buffers=64")));
+    QVERIFY(observations.contains(QStringLiteral("audio-appsrc:max-time=1000000000")));
     QVERIFY(observations.contains(QStringLiteral("audio-appsrc:first-local-pts=0")));
     std::atomic_bool cancelled{false};
     const GstRecordingFinalizeResult result = pipeline.finalize(30'000, cancelled);

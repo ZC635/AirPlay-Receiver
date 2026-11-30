@@ -242,6 +242,47 @@ bool setUnsignedProperty(GstElement *element, const char *property,
     return true;
 }
 
+struct AppSrcQueueLimits {
+    guint64 maxBytes;
+    guint64 maxBuffers;
+    guint64 maxTime;
+};
+
+constexpr AppSrcQueueLimits kVideoAppSrcQueueLimits{
+    64 * 1024 * 1024, 8, GST_SECOND};
+constexpr AppSrcQueueLimits kAudioAppSrcQueueLimits{
+    4 * 1024 * 1024, 64, GST_SECOND};
+
+bool setUnsigned64Property(GstElement *element, const char *property,
+                           guint64 value, QString *error)
+{
+    GParamSpec *spec = g_object_class_find_property(G_OBJECT_GET_CLASS(element), property);
+    if (!spec || G_PARAM_SPEC_VALUE_TYPE(spec) != G_TYPE_UINT64) {
+        if (error) {
+            *error = QStringLiteral("%1 uint64 property %2 is missing")
+                         .arg(QString::fromUtf8(GST_ELEMENT_NAME(element)),
+                              QString::fromLatin1(property));
+        }
+        return false;
+    }
+    g_object_set(element, property, value, nullptr);
+    return true;
+}
+
+bool configureBoundedAppSrc(GstElement *source,
+                            const AppSrcQueueLimits &limits,
+                            QString *error)
+{
+    // Keep the controller worker nonblocking while preventing ownership from
+    // moving into an unbounded asynchronous queue behind it.
+    g_object_set(source, "block", FALSE, "is-live", FALSE,
+                 "format", GST_FORMAT_TIME, nullptr);
+    return setUnsigned64Property(source, "max-bytes", limits.maxBytes, error) &&
+           setUnsigned64Property(source, "max-buffers", limits.maxBuffers, error) &&
+           setUnsigned64Property(source, "max-time", limits.maxTime, error) &&
+           setEnumProperty(source, "leaky-type", "downstream", error);
+}
+
 bool sampleHasVideoCaps(GstSample *sample,
                         const RecordingVideoDescription &expected,
                         int *stride,
@@ -438,8 +479,15 @@ public:
             return false;
         }
 
-        g_object_set(source, "block", FALSE, "is-live", FALSE,
-                     "format", GST_FORMAT_TIME, nullptr);
+        if (!configureBoundedAppSrc(source, kVideoAppSrcQueueLimits, error)) {
+            gst_caps_unref(sourceCaps);
+            gst_caps_unref(encoderInputCaps);
+            gst_caps_unref(outputCaps);
+            unrefElements({source, convert, inputCapsFilter, encoder, parser,
+                           outputCapsFilter, mux, sink});
+            destroyPipeline(QStringLiteral("video-spool"), pipeline);
+            return false;
+        }
         gst_app_src_set_caps(GST_APP_SRC(source), sourceCaps);
         g_object_set(inputCapsFilter, "caps", encoderInputCaps, nullptr);
         g_object_set(outputCapsFilter, "caps", outputCaps, nullptr);
@@ -483,6 +531,16 @@ public:
         }
         observe(QStringLiteral("video-appsrc"), QStringLiteral("caps"),
                 capsText(inputCapsString.constData()));
+        observe(QStringLiteral("video-appsrc"), QStringLiteral("block"),
+                QStringLiteral("false"));
+        observe(QStringLiteral("video-appsrc"), QStringLiteral("leaky-type"),
+                QStringLiteral("downstream"));
+        observe(QStringLiteral("video-appsrc"), QStringLiteral("max-bytes"),
+                QString::number(kVideoAppSrcQueueLimits.maxBytes));
+        observe(QStringLiteral("video-appsrc"), QStringLiteral("max-buffers"),
+                QString::number(kVideoAppSrcQueueLimits.maxBuffers));
+        observe(QStringLiteral("video-appsrc"), QStringLiteral("max-time"),
+                QString::number(kVideoAppSrcQueueLimits.maxTime));
         observe(QStringLiteral("h264parse"), QStringLiteral("caps"),
                 QStringLiteral("video/x-h264,stream-format=avc,alignment=au"));
         observe(QStringLiteral("video-graph"), QStringLiteral("converters"),
@@ -553,6 +611,10 @@ public:
         int sampleStride = 0;
         gsize sampleSize = 0;
         if (!sampleHasVideoCaps(sample, config.video, &sampleStride, &sampleSize, error)) return false;
+        if (sampleSize > kVideoAppSrcQueueLimits.maxBytes) {
+            if (error) *error = QStringLiteral("RGBA video buffer exceeds the recording queue byte limit");
+            return false;
+        }
         GstBuffer *copy = gst_buffer_copy_deep(gst_sample_get_buffer(sample));
         if (!copy) {
             if (error) *error = QStringLiteral("Could not copy RGBA video buffer");
@@ -656,8 +718,15 @@ public:
             gst_object_unref(pipeline);
             return false;
         }
-        g_object_set(source, "block", FALSE, "is-live", FALSE,
-                     "format", GST_FORMAT_TIME, nullptr);
+        if (!configureBoundedAppSrc(source, kAudioAppSrcQueueLimits, error)) {
+            gst_caps_unref(sourceCaps);
+            gst_caps_unref(encoderCaps);
+            gst_caps_unref(aacCaps);
+            unrefElements({source, convert, resample, rawCapsFilter, encoder,
+                           parser, aacCapsFilter, mux, sink});
+            gst_object_unref(pipeline);
+            return false;
+        }
         gst_app_src_set_caps(GST_APP_SRC(source), sourceCaps);
         g_object_set(rawCapsFilter, "caps", encoderCaps, nullptr);
         g_object_set(aacCapsFilter, "caps", aacCaps, nullptr);
@@ -671,6 +740,16 @@ public:
             return false;
         }
         observe(QStringLiteral("avenc_aac"), QStringLiteral("bitrate"), QStringLiteral("192000"));
+        observe(QStringLiteral("audio-appsrc"), QStringLiteral("block"),
+                QStringLiteral("false"));
+        observe(QStringLiteral("audio-appsrc"), QStringLiteral("leaky-type"),
+                QStringLiteral("downstream"));
+        observe(QStringLiteral("audio-appsrc"), QStringLiteral("max-bytes"),
+                QString::number(kAudioAppSrcQueueLimits.maxBytes));
+        observe(QStringLiteral("audio-appsrc"), QStringLiteral("max-buffers"),
+                QString::number(kAudioAppSrcQueueLimits.maxBuffers));
+        observe(QStringLiteral("audio-appsrc"), QStringLiteral("max-time"),
+                QString::number(kAudioAppSrcQueueLimits.maxTime));
         g_object_set(mux, "offset-to-zero", TRUE, nullptr);
         g_object_set(sink, "location", audioLocation.constData(), nullptr);
         gst_bin_add_many(GST_BIN(pipeline), source, convert, resample, rawCapsFilter,
@@ -710,6 +789,11 @@ public:
 
     bool pushAudioBuffer(GstSample *sample, qint64 localPtsNs, QString *error)
     {
+        if (gst_buffer_get_size(gst_sample_get_buffer(sample)) >
+            kAudioAppSrcQueueLimits.maxBytes) {
+            if (error) *error = QStringLiteral("S16LE audio buffer exceeds the recording queue byte limit");
+            return false;
+        }
         GstBuffer *copy = gst_buffer_copy_deep(gst_sample_get_buffer(sample));
         if (!copy) {
             if (error) *error = QStringLiteral("Could not copy S16LE audio buffer");
