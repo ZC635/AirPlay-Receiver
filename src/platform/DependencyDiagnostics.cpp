@@ -56,6 +56,45 @@ QStringList requiredRecordingFactories() {
 QStringList requiredUxPlayPlugins() {
     return {"app", "libav", "playback", "autodetect", "videoparsersbad"};
 }
+
+#if AIRPLAY_WITH_UXPLAY
+bool packagePluginSource(GstPlugin *plugin, const QString &pluginDirectory,
+                         QString *canonicalSource = nullptr) {
+    const char *filename = plugin ? gst_plugin_get_filename(plugin) : nullptr;
+    if (!filename) {
+        return false;
+    }
+    const QFileInfo reported(QString::fromUtf8(filename));
+    if (!reported.fileName().endsWith(".dll", Qt::CaseInsensitive) ||
+        reported.fileName().contains(':')) {
+        return false;
+    }
+    const QString source = reported.canonicalFilePath();
+    if (source.isEmpty() || QFileInfo(source).absolutePath().compare(
+            pluginDirectory, Qt::CaseInsensitive) != 0) {
+        return false;
+    }
+    if (canonicalSource) {
+        *canonicalSource = source;
+    }
+    return true;
+}
+
+bool registryUsesPackagePlugins(GstRegistry *registry, const QString &pluginDirectory) {
+    GList *plugins = gst_registry_get_plugin_list(registry);
+    bool local = true;
+    for (GList *cursor = plugins; cursor; cursor = cursor->next) {
+        auto *plugin = GST_PLUGIN(cursor->data);
+        if (gst_plugin_get_filename(plugin) &&
+            !packagePluginSource(plugin, pluginDirectory)) {
+            local = false;
+            break;
+        }
+    }
+    gst_plugin_list_free(plugins);
+    return local;
+}
+#endif
 }
 
 DiagnosticResult DependencyDiagnostics::checkExecutable(const QString &name) {
@@ -264,14 +303,31 @@ GStreamerPluginReadiness DependencyDiagnostics::checkPackageGStreamerPluginReadi
         result.initializationError=error && error->message?QString::fromUtf8(error->message):QStringLiteral("GStreamer initialization failed");
         g_clear_error(&error); return result;
     }
-    const auto directory=QDir(packageDirectory).filePath("gstreamer-plugins");
+    GstRegistry *registry = gst_registry_get();
+    const QString directory = QFileInfo(
+        QDir(packageDirectory).filePath("gstreamer-plugins")).canonicalFilePath();
+    // gst_init_check has materialized the private registry in memory. Reject the
+    // whole snapshot before any cached dynamic plugin can execute.
+    if (directory.isEmpty() || !registryUsesPackagePlugins(registry, directory)) {
+        return checkGStreamerPluginReadiness({});
+    }
     return checkGStreamerPluginReadiness([&](const QString &name) {
-        auto plugin=gst_plugin_load_by_name(name.toUtf8().constData());
-        if (!plugin) return false;
-        const auto source=gst_plugin_get_filename(plugin);
-        const auto actual=source?QFileInfo(QString::fromUtf8(source)).canonicalFilePath():QString{};
-        const bool local=!actual.isEmpty() && QFileInfo(actual).absolutePath().compare(QFileInfo(directory).canonicalFilePath(),Qt::CaseInsensitive)==0;
-        gst_object_unref(plugin); return local;
+        GstPlugin *plugin = gst_registry_find_plugin(
+            registry, name.toUtf8().constData());
+        QString expectedSource;
+        if (!plugin || !packagePluginSource(plugin, directory, &expectedSource)) {
+            if (plugin) gst_object_unref(plugin);
+            return false;
+        }
+        // Load the validated registry object itself, not a fresh name lookup.
+        GstPlugin *loaded = gst_plugin_load(plugin);
+        QString loadedSource;
+        const bool local = loaded &&
+            packagePluginSource(loaded, directory, &loadedSource) &&
+            expectedSource.compare(loadedSource, Qt::CaseInsensitive) == 0;
+        if (loaded) gst_object_unref(loaded);
+        gst_object_unref(plugin);
+        return local;
     });
 #else
     Q_UNUSED(packageDirectory)
