@@ -1,5 +1,10 @@
 #include "backend/VideoFrameBridge.h"
 
+#include <QMetaObject>
+#include <QMutexLocker>
+#include <QPointer>
+#include <QThread>
+
 #include <utility>
 
 VideoFrameBridge::VideoFrameBridge(AppSinkFrameSource *source, QObject *parent)
@@ -12,6 +17,9 @@ VideoFrameBridge::~VideoFrameBridge() {
     if (m_source) {
         m_source->setFrameAvailableCallback({});
     }
+    QMutexLocker locker(&m_frameMutex);
+    m_pendingFrame = QImage();
+    m_deliveryScheduled = false;
 }
 
 void VideoFrameBridge::start() {
@@ -30,7 +38,8 @@ void VideoFrameBridge::processFrame() {
         return;
     }
     if (m_observation) m_observation->observe(VideoObservation::BridgeSample);
-    if (sample->bytes.isEmpty() || sample->width <= 0 || sample->height <= 0) {
+    if (sample->bytes.isEmpty() ||
+        !VideoFrameLimits::dimensionsAreValid(sample->width, sample->height)) {
         if (m_observation) m_observation->observe(VideoObservation::BridgeRejected, "empty_or_dimensions");
         return;
     }
@@ -38,8 +47,14 @@ void VideoFrameBridge::processFrame() {
         if (m_observation) m_observation->observe(VideoObservation::BridgeRejected, "format");
         return;
     }
-    if (sample->bytesPerLine < sample->width * 4) {
-        if (m_observation) m_observation->observe(VideoObservation::BridgeRejected, "stride");
+    const auto needed = VideoFrameLimits::checkedByteCount(
+        sample->width, sample->height, sample->bytesPerLine);
+    if (!needed) {
+        if (m_observation) m_observation->observe(VideoObservation::BridgeRejected, "frame_layout");
+        return;
+    }
+    if (sample->bytes.size() < *needed) {
+        if (m_observation) m_observation->observe(VideoObservation::BridgeRejected, "buffer_size");
         return;
     }
 
@@ -47,6 +62,68 @@ void VideoFrameBridge::processFrame() {
                  sample->width, sample->height,
                  sample->bytesPerLine, QImage::Format_RGBA8888);
     QImage copy = frame.copy();
+    if (copy.isNull()) {
+        if (m_observation) m_observation->observe(VideoObservation::BridgeRejected, "image_copy");
+        return;
+    }
     if (m_observation) m_observation->observe(VideoObservation::BridgeAccepted);
-    emit frameReady(copy);
+    queueFrameForDelivery(std::move(copy));
+}
+
+void VideoFrameBridge::queueFrameForDelivery(QImage frame) {
+    if (QThread::currentThread() == thread()) {
+        emit frameReady(std::move(frame));
+        return;
+    }
+
+    bool shouldSchedule = false;
+    {
+        QMutexLocker locker(&m_frameMutex);
+        m_pendingFrame = std::move(frame);
+        if (!m_deliveryScheduled) {
+            m_deliveryScheduled = true;
+            shouldSchedule = true;
+        }
+    }
+
+    if (shouldSchedule &&
+        !QMetaObject::invokeMethod(this, &VideoFrameBridge::deliverPendingFrame,
+                                   Qt::QueuedConnection)) {
+        QMutexLocker locker(&m_frameMutex);
+        m_pendingFrame = QImage();
+        m_deliveryScheduled = false;
+    }
+}
+
+void VideoFrameBridge::deliverPendingFrame() {
+    QImage frame;
+    {
+        QMutexLocker locker(&m_frameMutex);
+        frame = std::move(m_pendingFrame);
+        m_pendingFrame = QImage();
+    }
+
+    if (!frame.isNull()) {
+        QPointer<VideoFrameBridge> guard(this);
+        emit frameReady(std::move(frame));
+        if (!guard) return;
+    }
+
+    bool shouldSchedule = false;
+    {
+        QMutexLocker locker(&m_frameMutex);
+        if (m_pendingFrame.isNull()) {
+            m_deliveryScheduled = false;
+        } else {
+            shouldSchedule = true;
+        }
+    }
+
+    if (shouldSchedule &&
+        !QMetaObject::invokeMethod(this, &VideoFrameBridge::deliverPendingFrame,
+                                   Qt::QueuedConnection)) {
+        QMutexLocker locker(&m_frameMutex);
+        m_pendingFrame = QImage();
+        m_deliveryScheduled = false;
+    }
 }

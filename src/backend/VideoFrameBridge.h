@@ -2,6 +2,7 @@
 
 #include <QObject>
 #include <QImage>
+#include <QMutex>
 
 #include <memory>
 
@@ -24,8 +25,15 @@ signals:
     void frameReady(QImage frame);
 
 private:
+    void queueFrameForDelivery(QImage frame);
+    void deliverPendingFrame();
+
     std::unique_ptr<AppSinkFrameSource> m_ownedSource;
     AppSinkFrameSource *m_source = nullptr;
     bool m_started = false;
     std::shared_ptr<VideoObservation> m_observation;
+    // Cross-thread producers replace this slot. Queued wakeups contain no image.
+    QMutex m_frameMutex;
+    QImage m_pendingFrame;
+    bool m_deliveryScheduled = false;
 };
