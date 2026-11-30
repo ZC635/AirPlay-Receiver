@@ -2,6 +2,7 @@
 
 #include "backend/GstSampleQueue.h"
 #include "backend/RecordingTimeline.h"
+#include "backend/RecordingVideoSample.h"
 
 #include <QDir>
 #include <QFile>
@@ -19,6 +20,7 @@
 #include <chrono>
 #include <deque>
 #include <exception>
+#include <limits>
 #include <mutex>
 #include <utility>
 
@@ -36,9 +38,15 @@ QString exceptionError(const QString &operation)
     }
 }
 
-bool parseVideoDescription(GstSample *sample, RecordingVideoDescription *description)
+bool parseVideoDescription(GstSample *sample,
+                           const RecordingVideoResourceEnvelope &envelope,
+                           RecordingVideoDescription *description,
+                           gsize *bufferBytes = nullptr)
 {
-    if (!sample || !description) return false;
+    if (!sample || !description ||
+        !recordingVideoResourceEnvelopeIsValid(envelope)) {
+        return false;
+    }
     GstCaps *caps = gst_sample_get_caps(sample);
     GstBuffer *buffer = gst_sample_get_buffer(sample);
     if (!caps || gst_caps_is_empty(caps) || gst_caps_is_any(caps) || !buffer ||
@@ -56,12 +64,7 @@ bool parseVideoDescription(GstSample *sample, RecordingVideoDescription *descrip
     RecordingVideoDescription parsed;
     if (!gst_structure_get_int(structure, "width", &parsed.width) ||
         !gst_structure_get_int(structure, "height", &parsed.height) ||
-        parsed.width <= 0 || parsed.height <= 0) {
-        return false;
-    }
-    const quint64 minimumSize = static_cast<quint64>(parsed.width) *
-                                static_cast<quint64>(parsed.height) * 4u;
-    if (minimumSize > G_MAXSIZE || gst_buffer_get_size(buffer) < minimumSize) {
+        !recordingVideoDimensionsFitEnvelope(parsed.width, parsed.height, envelope)) {
         return false;
     }
     if (!gst_structure_get_fraction(structure, "framerate", &parsed.fpsNumerator,
@@ -69,13 +72,24 @@ bool parseVideoDescription(GstSample *sample, RecordingVideoDescription *descrip
         parsed.fpsNumerator = 0;
         parsed.fpsDenominator = 1;
     }
+    if (!recordingVideoFrameRateFitsEnvelope(parsed.fpsNumerator,
+                                             parsed.fpsDenominator,
+                                             envelope)) {
+        return false;
+    }
     if (!gst_structure_get_fraction(structure, "pixel-aspect-ratio",
                                     &parsed.pixelAspectNumerator,
                                     &parsed.pixelAspectDenominator)) {
         parsed.pixelAspectNumerator = 1;
         parsed.pixelAspectDenominator = 1;
     }
+    RecordingVideoBufferLayout layout;
+    if (!recordingVideoBufferLayout(buffer, parsed.width, parsed.height,
+                                    &layout)) {
+        return false;
+    }
     *description = parsed;
+    if (bufferBytes) *bufferBytes = layout.bufferBytes;
     return true;
 }
 
@@ -178,58 +192,79 @@ class RecordingControllerPrivate;
 struct VideoEnvelope {
     GstSample *sample = nullptr;
     qint64 arrivalNanoseconds = -1;
+    gsize bufferBytes = 0;
 };
 
 class VideoEnvelopeQueue final {
 public:
     explicit VideoEnvelopeQueue(qsizetype capacity)
-        : m_samples(capacity)
+        : m_capacity(capacity)
     {
     }
 
-    bool tryPushBorrowed(GstSample *sample, qint64 arrivalNanoseconds) noexcept
+    ~VideoEnvelopeQueue()
     {
-        if (!sample || arrivalNanoseconds < 0) return false;
+        clear();
+    }
+
+    bool tryPushBorrowed(GstSample *sample, qint64 arrivalNanoseconds,
+                         gsize bufferBytes, quint64 byteCapacity) noexcept
+    {
+        if (!sample || arrivalNanoseconds < 0 || bufferBytes == 0 ||
+            m_capacity <= 0 || byteCapacity == 0) {
+            return false;
+        }
         QMutexLocker locker(&m_mutex);
+        if (static_cast<qsizetype>(m_samples.size()) >= m_capacity ||
+            m_queuedBytes > byteCapacity ||
+            static_cast<quint64>(bufferBytes) > byteCapacity - m_queuedBytes) {
+            return false;
+        }
+        GstSample *retained = gst_sample_ref(sample);
         try {
-            m_arrivals.push_back(arrivalNanoseconds);
+            m_samples.push_back({retained, arrivalNanoseconds, bufferBytes});
         } catch (...) {
+            gst_sample_unref(retained);
             return false;
         }
-        if (!m_samples.tryPushBorrowed(sample)) {
-            m_arrivals.pop_back();
-            return false;
-        }
+        m_queuedBytes += static_cast<quint64>(bufferBytes);
         return true;
     }
 
     VideoEnvelope tryPopOwned()
     {
         QMutexLocker locker(&m_mutex);
-        GstSample *sample = m_samples.tryPopOwned();
-        if (!sample) return {};
-        const qint64 arrival = m_arrivals.front();
-        m_arrivals.pop_front();
-        return {sample, arrival};
+        if (m_samples.empty()) return {};
+        const VideoEnvelope sample = m_samples.front();
+        m_samples.pop_front();
+        m_queuedBytes -= static_cast<quint64>(sample.bufferBytes);
+        return sample;
     }
 
     void clear()
     {
-        QMutexLocker locker(&m_mutex);
-        m_samples.clear();
-        m_arrivals.clear();
+        std::deque<VideoEnvelope> samples;
+        {
+            QMutexLocker locker(&m_mutex);
+            samples.swap(m_samples);
+            m_queuedBytes = 0;
+        }
+        for (const VideoEnvelope &sample : samples) {
+            gst_sample_unref(sample.sample);
+        }
     }
 
     qsizetype size() const
     {
         QMutexLocker locker(&m_mutex);
-        return static_cast<qsizetype>(m_arrivals.size());
+        return static_cast<qsizetype>(m_samples.size());
     }
 
 private:
+    const qsizetype m_capacity;
     mutable QMutex m_mutex;
-    GstSampleQueue m_samples;
-    std::deque<qint64> m_arrivals;
+    std::deque<VideoEnvelope> m_samples;
+    quint64 m_queuedBytes = 0;
 };
 
 class RecordingWorker final : public QObject {
@@ -265,7 +300,7 @@ public:
 
     QString begin(const RecordingFileReservation &reservation,
                   const QString &preferredEncoder,
-                  int negotiatedFrameRate,
+                  RecordingVideoResourceEnvelope videoEnvelope,
                   quint64 generation)
     {
         if (!prepareOwnedFinalForNewSession()) {
@@ -276,7 +311,7 @@ public:
         clearQueues();
         m_reservation = reservation;
         m_preferredEncoder = preferredEncoder;
-        m_negotiatedFrameRate = negotiatedFrameRate;
+        m_videoEnvelope = videoEnvelope;
         m_generation = generation;
         m_timeline = RecordingTimeline{};
         m_pipelineStarted = false;
@@ -489,12 +524,13 @@ private:
     bool processVideo(GstSample *sample, qint64 arrival)
     {
         RecordingVideoDescription description;
-        if (!parseVideoDescription(sample, &description)) return false;
+        if (!parseVideoDescription(sample, m_videoEnvelope, &description)) return false;
         const qint64 pts = samplePts(sample);
         if (arrival < 0) return false;
 
         if (!m_pipelineStarted) {
-            if (!m_timeline.start(pts, description, arrival, m_negotiatedFrameRate)) {
+            if (!m_timeline.start(pts, description, arrival,
+                                  m_videoEnvelope.maximumFrameRate)) {
                 return false;
             }
             const RecordingVideoDescription locked = m_timeline.lockedDescription();
@@ -736,7 +772,7 @@ private:
     QString m_warning;
     QString m_ownedFinal;
     bool m_ownedFinalAwaitingAcknowledgement = false;
-    int m_negotiatedFrameRate = 30;
+    RecordingVideoResourceEnvelope m_videoEnvelope;
     quint64 m_generation = 0;
     bool m_active = false;
     bool m_pipelineStarted = false;
@@ -746,12 +782,46 @@ private:
 
 class RecordingControllerPrivate {
 public:
-    explicit RecordingControllerPrivate(int fps, RecordingControllerHooks suppliedHooks)
-        : negotiatedFrameRate(fps),
+    explicit RecordingControllerPrivate(RecordingVideoResourceEnvelope envelope,
+                                        RecordingControllerHooks suppliedHooks)
+        : maximumVideoWidth(envelope.maximumWidth),
+          maximumVideoHeight(envelope.maximumHeight),
+          maximumFrameRate(envelope.maximumFrameRate),
+          activeMaximumVideoWidth(envelope.maximumWidth),
+          activeMaximumVideoHeight(envelope.maximumHeight),
+          activeMaximumFrameRate(envelope.maximumFrameRate),
           hooks(completedHooks(std::move(suppliedHooks))),
           videoQueue(RecordingController::VideoQueueCapacity),
           audioQueue(RecordingController::AudioQueueCapacity)
     {
+    }
+
+    RecordingVideoResourceEnvelope currentVideoEnvelope() const noexcept
+    {
+        return {maximumVideoWidth.load(std::memory_order_acquire),
+                maximumVideoHeight.load(std::memory_order_acquire),
+                maximumFrameRate.load(std::memory_order_acquire)};
+    }
+
+    RecordingVideoResourceEnvelope activeVideoEnvelope() const noexcept
+    {
+        return {activeMaximumVideoWidth.load(std::memory_order_acquire),
+                activeMaximumVideoHeight.load(std::memory_order_acquire),
+                activeMaximumFrameRate.load(std::memory_order_acquire)};
+    }
+
+    void setCurrentVideoEnvelope(const RecordingVideoResourceEnvelope &envelope) noexcept
+    {
+        maximumVideoWidth.store(envelope.maximumWidth, std::memory_order_release);
+        maximumVideoHeight.store(envelope.maximumHeight, std::memory_order_release);
+        maximumFrameRate.store(envelope.maximumFrameRate, std::memory_order_release);
+    }
+
+    void lockActiveVideoEnvelope(const RecordingVideoResourceEnvelope &envelope) noexcept
+    {
+        activeMaximumVideoWidth.store(envelope.maximumWidth, std::memory_order_release);
+        activeMaximumVideoHeight.store(envelope.maximumHeight, std::memory_order_release);
+        activeMaximumFrameRate.store(envelope.maximumFrameRate, std::memory_order_release);
     }
 
     void clearQueues()
@@ -773,7 +843,12 @@ public:
         accepting.store(true, std::memory_order_release);
     }
 
-    int negotiatedFrameRate;
+    std::atomic<int> maximumVideoWidth;
+    std::atomic<int> maximumVideoHeight;
+    std::atomic<int> maximumFrameRate;
+    std::atomic<int> activeMaximumVideoWidth;
+    std::atomic<int> activeMaximumVideoHeight;
+    std::atomic<int> activeMaximumFrameRate;
     RecordingControllerHooks hooks;
     QMutex queueGate;
     VideoEnvelopeQueue videoQueue;
@@ -793,9 +868,21 @@ public:
 RecordingController::RecordingController(int negotiatedFrameRate,
                                          RecordingControllerHooks hooks,
                                          QObject *parent)
+    : RecordingController(1920, 1080, negotiatedFrameRate,
+                          std::move(hooks), parent)
+{
+}
+
+RecordingController::RecordingController(int maximumVideoWidth,
+                                         int maximumVideoHeight,
+                                         int negotiatedFrameRate,
+                                         RecordingControllerHooks hooks,
+                                         QObject *parent)
     : QObject(parent),
-      d(std::make_unique<RecordingControllerPrivate>(negotiatedFrameRate,
-                                                     std::move(hooks)))
+      d(std::make_unique<RecordingControllerPrivate>(
+          recordingVideoResourceEnvelope(maximumVideoWidth, maximumVideoHeight,
+                                         negotiatedFrameRate),
+          std::move(hooks)))
 {
     qRegisterMetaType<RecordingState>();
     qRegisterMetaType<RecordingResult>();
@@ -891,13 +978,21 @@ RecordingStartResult RecordingController::start(const RecordingOptions &options)
     d->cancelled.store(false, std::memory_order_release);
     d->clearQueues();
     d->drainScheduled.store(false, std::memory_order_release);
+    const RecordingVideoResourceEnvelope videoEnvelope = d->currentVideoEnvelope();
+    if (!recordingVideoResourceEnvelopeIsValid(videoEnvelope) ||
+        recordingVideoEnvelopeByteLimit(videoEnvelope) == 0) {
+        try { d->hooks.discard(*reservationResult.reservation); } catch (...) {}
+        return {false, QStringLiteral("Configured recording video envelope is invalid")};
+    }
+    d->lockActiveVideoEnvelope(videoEnvelope);
     const quint64 generation = ++d->generation;
     QString workerBeginError;
     QMetaObject::invokeMethod(d->worker,
         [worker = d->worker, reservation = *reservationResult.reservation,
          preferred = capability.preferredEncoder,
-         fps = d->negotiatedFrameRate, generation, &workerBeginError] {
-            workerBeginError = worker->begin(reservation, preferred, fps, generation);
+         videoEnvelope, generation, &workerBeginError] {
+            workerBeginError = worker->begin(reservation, preferred,
+                                             videoEnvelope, generation);
         }, Qt::BlockingQueuedConnection);
     if (!workerBeginError.isEmpty()) return {false, workerBeginError};
     if (d->cancelled.load(std::memory_order_acquire)) {
@@ -909,12 +1004,23 @@ RecordingStartResult RecordingController::start(const RecordingOptions &options)
     return {true, {}};
 }
 
-void RecordingController::setFallbackFrameRate(int frameRate)
+void RecordingController::setVideoResourceEnvelope(int maximumVideoWidth,
+                                                   int maximumVideoHeight,
+                                                   int maximumFrameRate)
 {
     Q_ASSERT(QThread::currentThread() == thread());
-    if (frameRate > 0) {
-        d->negotiatedFrameRate = frameRate;
+    const RecordingVideoResourceEnvelope envelope = recordingVideoResourceEnvelope(
+        maximumVideoWidth, maximumVideoHeight, maximumFrameRate);
+    if (recordingVideoResourceEnvelopeIsValid(envelope) &&
+        recordingVideoEnvelopeByteLimit(envelope) > 0) {
+        d->setCurrentVideoEnvelope(envelope);
     }
+}
+
+void RecordingController::setFallbackFrameRate(int frameRate)
+{
+    const RecordingVideoResourceEnvelope current = d->currentVideoEnvelope();
+    setVideoResourceEnvelope(current.maximumWidth, current.maximumHeight, frameRate);
 }
 
 void RecordingController::stop()
@@ -959,8 +1065,13 @@ void RecordingController::acknowledgeResult()
 
 bool RecordingController::tryEnqueueVideoSample(GstSample *borrowedSample) noexcept
 {
+    const RecordingVideoResourceEnvelope currentEnvelope = d->currentVideoEnvelope();
     RecordingVideoDescription description;
-    if (!parseVideoDescription(borrowedSample, &description)) return false;
+    gsize bufferBytes = 0;
+    if (!parseVideoDescription(borrowedSample, currentEnvelope,
+                               &description, &bufferBytes)) {
+        return false;
+    }
     setAvailabilityFromAnyThread(true);
     if (!d->accepting.load(std::memory_order_acquire) ||
         state() != RecordingState::Recording) {
@@ -968,6 +1079,19 @@ bool RecordingController::tryEnqueueVideoSample(GstSample *borrowedSample) noexc
     }
     const quint64 sessionToken = d->acceptingGeneration.load(std::memory_order_acquire);
     if (sessionToken == 0) return false;
+    const RecordingVideoResourceEnvelope activeEnvelope = d->activeVideoEnvelope();
+    if (!parseVideoDescription(borrowedSample, activeEnvelope,
+                               &description, &bufferBytes)) {
+        return false;
+    }
+    const quint64 perFrameByteLimit = recordingVideoEnvelopeByteLimit(activeEnvelope);
+    if (perFrameByteLimit == 0 ||
+        perFrameByteLimit > std::numeric_limits<quint64>::max() /
+                                VideoQueueByteBudgetFrames) {
+        return false;
+    }
+    const quint64 queueByteCapacity = perFrameByteLimit *
+                                      VideoQueueByteBudgetFrames;
     qint64 arrival = -1;
     try {
         arrival = d->hooks.monotonicNanoseconds();
@@ -981,7 +1105,8 @@ bool RecordingController::tryEnqueueVideoSample(GstSample *borrowedSample) noexc
         if (!d->accepting.load(std::memory_order_acquire) ||
             state() != RecordingState::Recording ||
             d->acceptingGeneration.load(std::memory_order_acquire) != sessionToken ||
-            !d->videoQueue.tryPushBorrowed(borrowedSample, arrival)) {
+            !d->videoQueue.tryPushBorrowed(borrowedSample, arrival,
+                                           bufferBytes, queueByteCapacity)) {
             return false;
         }
     }

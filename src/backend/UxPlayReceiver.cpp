@@ -297,6 +297,8 @@ UxPlayReceiver::UxPlayReceiver(UxPlayReceiverConfig config, QObject *parent)
     m_videoObservation = std::make_shared<VideoObservation>(m_diagnosticSink);
 #if AIRPLAY_WITH_UXPLAY
     m_recordingController = std::make_unique<RecordingController>(
+        videoQualityWidth(m_config.videoQuality.resolution),
+        videoQualityHeight(m_config.videoQuality.resolution),
         videoQualityMaxFPS(m_config.videoQuality.frameRate),
         m_config.recordingControllerHooks,
         this);
@@ -658,7 +660,9 @@ ReceiverConfigurationBatchResult UxPlayReceiver::applyConfigurationBatch(
         m_config.videoQuality = requestedQuality;
 #if AIRPLAY_WITH_UXPLAY
         if (m_recordingController) {
-            m_recordingController->setFallbackFrameRate(
+            m_recordingController->setVideoResourceEnvelope(
+                videoQualityWidth(requestedQuality.resolution),
+                videoQualityHeight(requestedQuality.resolution),
                 videoQualityMaxFPS(requestedQuality.frameRate));
         }
         if (m_discovery) {

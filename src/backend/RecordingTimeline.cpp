@@ -7,7 +7,7 @@
 namespace {
 
 constexpr qint64 kNanosecondsPerSecond = 1'000'000'000;
-constexpr int kMaximumBlackFramesPerPoll = 120;
+constexpr int kMaximumSyntheticCatchUpFrames = 4;
 
 bool addWithoutOverflow(qint64 left, qint64 right, qint64 *result) {
     if (right > 0 && left > std::numeric_limits<qint64>::max() - right) return false;
@@ -112,6 +112,22 @@ void RecordingTimeline::scheduleBlackAfterReal(qint64 normalizedPts) {
     }
 }
 
+void RecordingTimeline::advanceBlackFrame() {
+    if (!m_nextBlackPts.has_value()) return;
+    qint64 frameDuration = m_frameDurationQuotient;
+    m_frameRemainderAccumulator += m_frameDurationRemainder;
+    if (m_frameRemainderAccumulator >= m_frameDurationDivisor) {
+        frameDuration += m_frameRemainderAccumulator / m_frameDurationDivisor;
+        m_frameRemainderAccumulator %= m_frameDurationDivisor;
+    }
+    qint64 next = 0;
+    if (addWithoutOverflow(*m_nextBlackPts, frameDuration, &next)) {
+        m_nextBlackPts = next;
+    } else {
+        m_nextBlackPts.reset();
+    }
+}
+
 QVector<qint64> RecordingTimeline::blackFramePts(qint64 now) {
     QVector<qint64> result;
     if (!m_started || now < 0 || !m_lastRealArrival.has_value() ||
@@ -126,26 +142,25 @@ QVector<qint64> RecordingTimeline::blackFramePts(qint64 now) {
     if (elapsed < kNanosecondsPerSecond) return result;
     const qint64 target = saturatedAdd(*m_blackAnchorPts, elapsed);
 
-    result.reserve(kMaximumBlackFramesPerPoll);
-    while (result.size() < kMaximumBlackFramesPerPoll &&
+    result.reserve(kMaximumSyntheticCatchUpFrames);
+    while (result.size() < kMaximumSyntheticCatchUpFrames &&
            m_nextBlackPts.has_value() && *m_nextBlackPts <= target) {
         const qint64 current = *m_nextBlackPts;
         if (!m_lastEmittedPts.has_value() || current > *m_lastEmittedPts) {
             result.append(current);
             m_lastEmittedPts = current;
         }
-        qint64 frameDuration = m_frameDurationQuotient;
-        m_frameRemainderAccumulator += m_frameDurationRemainder;
-        if (m_frameRemainderAccumulator >= m_frameDurationDivisor) {
-            frameDuration += m_frameRemainderAccumulator / m_frameDurationDivisor;
-            m_frameRemainderAccumulator %= m_frameDurationDivisor;
+        advanceBlackFrame();
+    }
+    if (m_nextBlackPts.has_value() && *m_nextBlackPts <= target) {
+        result.clear();
+        if (!m_lastEmittedPts.has_value() || target > *m_lastEmittedPts) {
+            result.append(target);
+            m_lastEmittedPts = target;
         }
-        qint64 next = 0;
-        if (addWithoutOverflow(current, frameDuration, &next)) {
-            m_nextBlackPts = next;
-        } else {
-            m_nextBlackPts.reset();
-        }
+        m_nextBlackPts = target;
+        m_frameRemainderAccumulator = 0;
+        advanceBlackFrame();
     }
     return result;
 }

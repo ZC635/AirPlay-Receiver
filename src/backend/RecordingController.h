@@ -48,11 +48,18 @@ class RecordingController final : public QObject {
 
 public:
     static constexpr qsizetype VideoQueueCapacity = 8;
+    static constexpr qsizetype VideoQueueByteBudgetFrames = 4;
     static constexpr qsizetype AudioQueueCapacity = 64;
     static constexpr int FinalizeDeadlineMilliseconds = 30'000;
 
     explicit RecordingController(
         int negotiatedFrameRate = 30,
+        RecordingControllerHooks hooks = {},
+        QObject *parent = nullptr);
+    RecordingController(
+        int maximumVideoWidth,
+        int maximumVideoHeight,
+        int negotiatedFrameRate,
         RecordingControllerHooks hooks = {},
         QObject *parent = nullptr);
     ~RecordingController() override;
@@ -63,6 +70,9 @@ public:
     bool available() const;
     RecordingState state() const;
     RecordingStartResult start(const RecordingOptions &options);
+    void setVideoResourceEnvelope(int maximumVideoWidth,
+                                  int maximumVideoHeight,
+                                  int maximumFrameRate);
     void setFallbackFrameRate(int frameRate);
     void stop();
     void discard();

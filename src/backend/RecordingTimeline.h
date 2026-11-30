@@ -29,6 +29,7 @@ public:
 private:
     void reset();
     void scheduleBlackAfterReal(qint64 normalizedPts);
+    void advanceBlackFrame();
 
     bool m_started = false;
     qint64 m_originPts = 0;

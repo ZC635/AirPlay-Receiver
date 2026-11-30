@@ -189,6 +189,7 @@ if(AIRPLAY_WITH_UXPLAY)
         src/backend/RecordingController.h
         src/backend/GstRecordingPipeline.cpp
         src/backend/GstRecordingPipeline.h
+        src/backend/RecordingVideoSample.h
         src/backend/GstSampleQueue.cpp
         src/backend/GstSampleQueue.h
     )
