@@ -37,4 +37,8 @@ private:
     using FileHider = std::function<unsigned long(const QString &path)>;
     static RecordingFileReservationResult reserveWithFileHider(
         const QString &directory, const QDateTime &localNow, const QUuid &uuid, const FileHider &hide);
+    // Return zero on success or the native error from attempting a direct move.
+    using FileMover = std::function<unsigned long()>;
+    static QString commitWithFileMover(const RecordingFileReservation &reservation,
+                                       const FileMover &move);
 };

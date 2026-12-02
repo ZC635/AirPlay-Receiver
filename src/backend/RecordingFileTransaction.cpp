@@ -10,12 +10,16 @@
 #include <QMutex>
 #include <QMutexLocker>
 #include <QRegularExpression>
+#include <QScopeGuard>
 #include <QSet>
 #include <QSharedPointer>
 #include <QStandardPaths>
 #include <QTemporaryDir>
 
+#include <cstddef>
+#include <cstring>
 #include <string>
+#include <vector>
 
 #ifdef Q_OS_WIN
 #ifndef NOMINMAX
@@ -362,7 +366,111 @@ QString finalRecordingPath(const QDir &directory, const QDateTime &localNow) {
     return QDir::cleanPath(candidate);
 }
 
-QString publishTemporaryFile(const QString &temporaryPath, const QString &finalPath) {
+#ifdef Q_OS_WIN
+DWORD copyRecordingToHandle(HANDLE source, HANDLE destination) {
+    QByteArray buffer(256 * 1024, Qt::Uninitialized);
+    for (;;) {
+        DWORD bytesRead = 0;
+        if (!ReadFile(source, buffer.data(), static_cast<DWORD>(buffer.size()),
+                      &bytesRead, nullptr)) {
+            return GetLastError();
+        }
+        if (bytesRead == 0) return ERROR_SUCCESS;
+        DWORD bytesWritten = 0;
+        if (!WriteFile(destination, buffer.constData(), bytesRead, &bytesWritten, nullptr)) {
+            return GetLastError();
+        }
+        if (bytesWritten != bytesRead) return ERROR_WRITE_FAULT;
+    }
+}
+
+DWORD renameOwnedRecording(HANDLE recording, const std::wstring &finalPath) {
+    const auto nameBytes = finalPath.size() * sizeof(wchar_t);
+    std::vector<unsigned char> buffer(offsetof(FILE_RENAME_INFO, FileName) +
+                                      nameBytes + sizeof(wchar_t));
+    auto *rename = reinterpret_cast<FILE_RENAME_INFO *>(buffer.data());
+    rename->ReplaceIfExists = FALSE;
+    rename->RootDirectory = nullptr;
+    rename->FileNameLength = static_cast<DWORD>(nameBytes);
+    std::memcpy(rename->FileName, finalPath.data(), nameBytes);
+    if (!SetFileInformationByHandle(recording, FileRenameInfo, rename,
+                                    static_cast<DWORD>(buffer.size()))) {
+        return GetLastError();
+    }
+    return ERROR_SUCCESS;
+}
+
+QString publishAcrossVolumes(const QString &temporaryPath, const std::wstring &nativeTemporary,
+                             const QString &finalPath, const std::wstring &nativeFinal) {
+    // The output transaction lock also protects this name from stale-part cleanup.
+    const QString stagePath = QDir(QFileInfo(finalPath).absolutePath())
+                                  .filePath(QFileInfo(temporaryPath).fileName());
+    const std::wstring nativeStage = FileSystemPath::forIo(stagePath).toStdWString();
+    const HANDLE stage = CreateFileW(nativeStage.c_str(), GENERIC_WRITE | DELETE, 0, nullptr,
+                                    CREATE_NEW, FILE_ATTRIBUTE_HIDDEN, nullptr);
+    if (stage == INVALID_HANDLE_VALUE) {
+        return QStringLiteral("Could not create recording publication stage \"%1\" (Windows error %2)")
+            .arg(stagePath)
+            .arg(GetLastError());
+    }
+    const auto closeStage = qScopeGuard([&] { CloseHandle(stage); });
+
+    bool published = false;
+    // Keep the actual file object open until publication or rollback completes.
+    const auto removeUnpublishedStage = qScopeGuard([&] {
+        if (published) return;
+        FILE_DISPOSITION_INFO disposition{TRUE};
+        if (!SetFileInformationByHandle(stage, FileDispositionInfo, &disposition,
+                                        sizeof(disposition))) {
+            qWarning().noquote()
+                << QStringLiteral("Could not remove unpublished recording stage \"%1\" (Windows error %2)")
+                       .arg(stagePath)
+                       .arg(GetLastError());
+        }
+    });
+
+    const auto copy = [&] {
+        const HANDLE source = CreateFileW(nativeTemporary.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                          nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (source == INVALID_HANDLE_VALUE) return GetLastError();
+        const auto closeSource = qScopeGuard([&] { CloseHandle(source); });
+        return copyRecordingToHandle(source, stage);
+    };
+    const DWORD copyError = copy();
+    if (copyError != ERROR_SUCCESS) {
+        return QStringLiteral("Could not copy recording into publication stage \"%1\" (Windows error %2)")
+            .arg(stagePath)
+            .arg(copyError);
+    }
+
+    FILE_BASIC_INFO visibleAttributes{};
+    visibleAttributes.FileAttributes = FILE_ATTRIBUTE_ARCHIVE;
+    if (!SetFileInformationByHandle(stage, FileBasicInfo, &visibleAttributes,
+                                    sizeof(visibleAttributes)) || !FlushFileBuffers(stage)) {
+        return QStringLiteral("Could not flush completed recording publication stage \"%1\" (Windows error %2)")
+            .arg(stagePath)
+            .arg(GetLastError());
+    }
+
+    const DWORD renameError = renameOwnedRecording(stage, nativeFinal);
+    if (renameError != ERROR_SUCCESS) {
+        return QStringLiteral("Could not commit recording to \"%1\" (Windows error %2)")
+            .arg(finalPath)
+            .arg(renameError);
+    }
+    published = true;
+    if (!DeleteFileW(nativeTemporary.c_str())) {
+        qWarning().noquote()
+            << QStringLiteral("Committed recording but could not remove private staging copy: %1 (Windows error %2)")
+                   .arg(temporaryPath)
+                   .arg(GetLastError());
+    }
+    return {};
+}
+#endif
+
+QString publishTemporaryFile(const QString &temporaryPath, const QString &finalPath,
+                             const std::function<unsigned long()> &move) {
 #ifdef Q_OS_WIN
     const std::wstring nativeTemporary =
         FileSystemPath::forIo(temporaryPath).toStdWString();
@@ -374,31 +482,21 @@ QString publishTemporaryFile(const QString &temporaryPath, const QString &finalP
     // Omitting MOVEFILE_REPLACE_EXISTING makes same-volume publication an
     // atomic no-replace operation, even if the destination appears after the
     // earlier availability check.
-    if (MoveFileExW(nativeTemporary.c_str(), nativeFinal.c_str(), MOVEFILE_WRITE_THROUGH)) {
-        return {};
-    }
-    const DWORD moveError = GetLastError();
+    const DWORD moveError = move ? move() : [&] {
+        if (MoveFileExW(nativeTemporary.c_str(), nativeFinal.c_str(), MOVEFILE_WRITE_THROUGH)) {
+            return DWORD{ERROR_SUCCESS};
+        }
+        return GetLastError();
+    }();
+    if (moveError == ERROR_SUCCESS) return {};
     if (moveError != ERROR_NOT_SAME_DEVICE) {
         return QStringLiteral("Could not commit recording to \"%1\" (Windows error %2)")
             .arg(finalPath)
             .arg(moveError);
     }
-    // Preserve recording to another volume without reopening an existing
-    // destination or following a substituted reparse point.
-    if (!CopyFileExW(nativeTemporary.c_str(), nativeFinal.c_str(), nullptr, nullptr, nullptr,
-                     COPY_FILE_FAIL_IF_EXISTS)) {
-        return QStringLiteral("Could not commit recording to \"%1\" (Windows error %2)")
-            .arg(finalPath)
-            .arg(GetLastError());
-    }
-    if (!DeleteFileW(nativeTemporary.c_str())) {
-        qWarning().noquote()
-            << QStringLiteral("Committed recording but could not remove private staging copy: %1 (Windows error %2)")
-                   .arg(temporaryPath)
-                   .arg(GetLastError());
-    }
-    return {};
+    return publishAcrossVolumes(temporaryPath, nativeTemporary, finalPath, nativeFinal);
 #else
+    Q_UNUSED(move);
     QFile temporary(FileSystemPath::forIo(temporaryPath));
     if (temporary.rename(FileSystemPath::forIo(finalPath))) return {};
     return QStringLiteral("Could not commit recording to \"%1\": %2")
@@ -643,6 +741,11 @@ QString RecordingFileTransaction::claimOptionalAudioSpool(const QString &audioSp
 }
 
 QString RecordingFileTransaction::commit(const RecordingFileReservation &reservation) {
+    return commitWithFileMover(reservation, {});
+}
+
+QString RecordingFileTransaction::commitWithFileMover(const RecordingFileReservation &reservation,
+                                                      const FileMover &move) {
     const QFileInfo mp4Info(FileSystemPath::forIo(reservation.temporaryMp4Path));
     if (mp4Info.isSymLink() || (mp4Info.exists() && !mp4Info.isFile())) {
         return QStringLiteral("Temporary MP4 result is not a regular file: \"%1\"")
@@ -703,8 +806,8 @@ QString RecordingFileTransaction::commit(const RecordingFileReservation &reserva
     }
 #endif
 
-    QString publicationError =
-        publishTemporaryFile(reservation.temporaryMp4Path, reservation.finalPath);
+    const QString publicationError =
+        publishTemporaryFile(reservation.temporaryMp4Path, reservation.finalPath, move);
     if (!publicationError.isEmpty()) {
         QString error = publicationError;
 #ifdef Q_OS_WIN

@@ -64,6 +64,13 @@ RecordingFileReservation reserveOrFail(const QString &directory, const QUuid &uu
 }
 
 #ifdef Q_OS_WIN
+RecordingFileReservation publicationFixture(const QTemporaryDir &source,
+                                             const QString &output) {
+    const QStringList paths = temporaryPaths(source.path(), kId);
+    return {paths.first(), source.filePath(QStringLiteral("unused-audio.part")),
+            paths.last(), QDir(output).filePath(QStringLiteral("AirPlay Recording.mp4")), {}};
+}
+
 class DirectoryAccessDeny {
 public:
     DirectoryAccessDeny(const QString &path, DWORD permissions, DWORD inheritance)
@@ -737,6 +744,73 @@ private slots:
         QVERIFY(!QFileInfo::exists(reservation.videoSpoolPath));
         QVERIFY(!QFileInfo::exists(reservation.audioSpoolPath));
     }
+
+#ifdef Q_OS_WIN
+    void crossVolumeCommitRequiresAnExclusiveDestinationStageAndCanRetry_data() {
+        QTest::addColumn<bool>("longPath");
+        QTest::newRow("standard-path") << false;
+        QTest::newRow("long-unicode-path") << true;
+    }
+
+    void crossVolumeCommitRequiresAnExclusiveDestinationStageAndCanRetry() {
+        QFETCH(bool, longPath);
+        QTemporaryDir source;
+        QTemporaryDir directory;
+        QVERIFY(source.isValid() && directory.isValid());
+        const QString output = longPath
+            ? directory.filePath(QString(140, QChar('a')) + QStringLiteral("/目录") +
+                                 QString(140, QChar('b')))
+            : directory.path();
+        QVERIFY(QDir().mkpath(output));
+        const RecordingFileReservation reservation = publicationFixture(source, output);
+        if (longPath) QVERIFY(reservation.finalPath.size() > MAX_PATH);
+        const QString destinationStage = QDir(output).filePath(
+            QFileInfo(reservation.temporaryMp4Path).fileName());
+        const QByteArray recording(640 * 1024, 'm');
+        writeBytes(reservation.temporaryMp4Path, recording);
+        writeBytes(destinationStage, "existing destination stage");
+        const auto forceCrossVolume = []() -> unsigned long { return ERROR_NOT_SAME_DEVICE; };
+
+        const QString error = RecordingFileTransaction::commitWithFileMover(
+            reservation, forceCrossVolume);
+
+        QVERIFY2(error.contains(destinationStage), qPrintable(error));
+        QVERIFY(!QFileInfo::exists(reservation.finalPath));
+        QCOMPARE(readBytes(destinationStage), QByteArray("existing destination stage"));
+        QCOMPARE(readBytes(reservation.temporaryMp4Path), recording);
+        QVERIFY(QFile::remove(destinationStage));
+
+        QCOMPARE(RecordingFileTransaction::commitWithFileMover(reservation, forceCrossVolume),
+                 QString());
+        QCOMPARE(readBytes(reservation.finalPath), recording);
+        QVERIFY(!QFileInfo::exists(destinationStage));
+        QVERIFY(!QFileInfo::exists(reservation.temporaryMp4Path));
+        const DWORD attributes = GetFileAttributesW(
+            FileSystemPath::forIo(reservation.finalPath).toStdWString().c_str());
+        QVERIFY(attributes != INVALID_FILE_ATTRIBUTES);
+        QCOMPARE(attributes & FILE_ATTRIBUTE_HIDDEN, DWORD(0));
+    }
+
+    void crossVolumeCommitPreservesFinalCreatedAfterPreflight() {
+        QTemporaryDir source;
+        QTemporaryDir directory;
+        QVERIFY(source.isValid() && directory.isValid());
+        const RecordingFileReservation reservation = publicationFixture(source, directory.path());
+        const QString destinationStage = directory.filePath(
+            QFileInfo(reservation.temporaryMp4Path).fileName());
+        writeBytes(reservation.temporaryMp4Path, "completed recording");
+
+        const QString error = RecordingFileTransaction::commitWithFileMover(reservation, [&] {
+            writeBytes(reservation.finalPath, "existing final");
+            return ERROR_NOT_SAME_DEVICE;
+        });
+
+        QVERIFY2(error.contains(reservation.finalPath), qPrintable(error));
+        QCOMPARE(readBytes(reservation.finalPath), QByteArray("existing final"));
+        QCOMPARE(readBytes(reservation.temporaryMp4Path), QByteArray("completed recording"));
+        QVERIFY(!QFileInfo::exists(destinationStage));
+    }
+#endif
 
     void discardWithMissingTempNeverDeletesExternalFinal() {
         QTemporaryDir directory;
