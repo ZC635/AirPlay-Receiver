@@ -12,6 +12,7 @@
 
 #include <chrono>
 #include <cstring>
+#include <utility>
 
 #ifdef Q_OS_WIN
 #include <windows.h>
@@ -246,12 +247,25 @@ struct AppSrcQueueLimits {
     guint64 maxBytes;
     guint64 maxBuffers;
     guint64 maxTime;
+    const char *leakyType;
 };
 
 constexpr AppSrcQueueLimits kVideoAppSrcQueueLimits{
-    64 * 1024 * 1024, 8, GST_SECOND};
+    64 * 1024 * 1024, 8, GST_SECOND, "downstream"};
 constexpr AppSrcQueueLimits kAudioAppSrcQueueLimits{
-    4 * 1024 * 1024, 64, GST_SECOND};
+    4 * 1024 * 1024, 64, GST_SECOND, "upstream"};
+
+bool appSrcHasByteRoom(GstElement *source, guint64 bytes, guint64 byteLimit)
+{
+    // Only the recording worker pushes samples. Concurrent pops can free space.
+    return bytes <= byteLimit &&
+           gst_app_src_get_current_level_bytes(GST_APP_SRC(source)) <= byteLimit - bytes;
+}
+
+void markQueueDiscontinuity(GstBuffer *buffer, bool &pending)
+{
+    if (std::exchange(pending, false)) GST_BUFFER_FLAG_SET(buffer, GST_BUFFER_FLAG_DISCONT);
+}
 
 bool setUnsigned64Property(GstElement *element, const char *property,
                            guint64 value, QString *error)
@@ -280,7 +294,7 @@ bool configureBoundedAppSrc(GstElement *source,
     return setUnsigned64Property(source, "max-bytes", limits.maxBytes, error) &&
            setUnsigned64Property(source, "max-buffers", limits.maxBuffers, error) &&
            setUnsigned64Property(source, "max-time", limits.maxTime, error) &&
-           setEnumProperty(source, "leaky-type", "downstream", error);
+           setEnumProperty(source, "leaky-type", limits.leakyType, error);
 }
 
 bool sampleHasVideoCaps(GstSample *sample,
@@ -406,6 +420,7 @@ public:
         }
         videoPipeline = nullptr;
         videoSource = nullptr;
+        videoQueueDiscontinuity = false;
         started = false;
     }
 
@@ -416,6 +431,7 @@ public:
         }
         audioPipeline = nullptr;
         audioSource = nullptr;
+        audioQueueDiscontinuity = false;
     }
 
     void cleanupAll()
@@ -534,7 +550,7 @@ public:
         observe(QStringLiteral("video-appsrc"), QStringLiteral("block"),
                 QStringLiteral("false"));
         observe(QStringLiteral("video-appsrc"), QStringLiteral("leaky-type"),
-                QStringLiteral("downstream"));
+                QString::fromLatin1(kVideoAppSrcQueueLimits.leakyType));
         observe(QStringLiteral("video-appsrc"), QStringLiteral("max-bytes"),
                 QString::number(kVideoAppSrcQueueLimits.maxBytes));
         observe(QStringLiteral("video-appsrc"), QStringLiteral("max-buffers"),
@@ -615,6 +631,10 @@ public:
             if (error) *error = QStringLiteral("RGBA video buffer exceeds the recording queue byte limit");
             return false;
         }
+        if (!appSrcHasByteRoom(videoSource, sampleSize, kVideoAppSrcQueueLimits.maxBytes)) {
+            videoQueueDiscontinuity = true;
+            return true;
+        }
         GstBuffer *copy = gst_buffer_copy_deep(gst_sample_get_buffer(sample));
         if (!copy) {
             if (error) *error = QStringLiteral("Could not copy RGBA video buffer");
@@ -622,6 +642,7 @@ public:
         }
         GST_BUFFER_PTS(copy) = static_cast<GstClockTime>(normalizedPtsNs);
         GST_BUFFER_DTS(copy) = GST_CLOCK_TIME_NONE;
+        markQueueDiscontinuity(copy, videoQueueDiscontinuity);
         if (hooks.bufferPushed) hooks.bufferPushed(QStringLiteral("video"), copy);
         const GstFlowReturn flow = gst_app_src_push_buffer(GST_APP_SRC(videoSource), copy);
         if (flow != GST_FLOW_OK) {
@@ -743,7 +764,7 @@ public:
         observe(QStringLiteral("audio-appsrc"), QStringLiteral("block"),
                 QStringLiteral("false"));
         observe(QStringLiteral("audio-appsrc"), QStringLiteral("leaky-type"),
-                QStringLiteral("downstream"));
+                QString::fromLatin1(kAudioAppSrcQueueLimits.leakyType));
         observe(QStringLiteral("audio-appsrc"), QStringLiteral("max-bytes"),
                 QString::number(kAudioAppSrcQueueLimits.maxBytes));
         observe(QStringLiteral("audio-appsrc"), QStringLiteral("max-buffers"),
@@ -761,6 +782,7 @@ public:
             gst_object_unref(pipeline);
             return false;
         }
+        if (hooks.audioSourceConfigured) hooks.audioSourceConfigured(source);
         HiddenFileLease visibility(config.audioSpoolPath);
         if (!visibility.makeVisible(error)) {
             gst_element_set_state(pipeline, GST_STATE_NULL);
@@ -789,18 +811,28 @@ public:
 
     bool pushAudioBuffer(GstSample *sample, qint64 localPtsNs, QString *error)
     {
-        if (gst_buffer_get_size(gst_sample_get_buffer(sample)) >
-            kAudioAppSrcQueueLimits.maxBytes) {
-            if (error) *error = QStringLiteral("S16LE audio buffer exceeds the recording queue byte limit");
-            return false;
+        GstBuffer *input = gst_sample_get_buffer(sample);
+        guint64 queuedBuffers = 0;
+        guint64 queuedTime = 0;
+        g_object_get(audioSource, "current-level-buffers", &queuedBuffers,
+                     "current-level-time", &queuedTime, nullptr);
+        // The muxer normalizes to the first surviving audio PTS. Keep that
+        // buffer queued and shed new audio when the encoder falls behind.
+        if (queuedBuffers >= kAudioAppSrcQueueLimits.maxBuffers ||
+            queuedTime >= kAudioAppSrcQueueLimits.maxTime ||
+            !appSrcHasByteRoom(audioSource, gst_buffer_get_size(input),
+                               kAudioAppSrcQueueLimits.maxBytes)) {
+            audioQueueDiscontinuity = true;
+            return true;
         }
-        GstBuffer *copy = gst_buffer_copy_deep(gst_sample_get_buffer(sample));
+        GstBuffer *copy = gst_buffer_copy_deep(input);
         if (!copy) {
             if (error) *error = QStringLiteral("Could not copy S16LE audio buffer");
             return false;
         }
         GST_BUFFER_PTS(copy) = static_cast<GstClockTime>(localPtsNs);
         GST_BUFFER_DTS(copy) = GST_CLOCK_TIME_NONE;
+        markQueueDiscontinuity(copy, audioQueueDiscontinuity);
         if (hooks.bufferPushed) hooks.bufferPushed(QStringLiteral("audio"), copy);
         const GstFlowReturn flow = gst_app_src_push_buffer(GST_APP_SRC(audioSource), copy);
         if (flow != GST_FLOW_OK) {
@@ -1017,6 +1049,8 @@ public:
     GstElement *videoSource = nullptr;
     GstElement *audioPipeline = nullptr;
     GstElement *audioSource = nullptr;
+    bool videoQueueDiscontinuity = false;
+    bool audioQueueDiscontinuity = false;
     QString encoderName;
     qint64 audioOriginPts = -1;
     bool hasAudio = false;
@@ -1143,6 +1177,11 @@ bool GstRecordingPipeline::pushBlackFrame(qint64 normalizedPtsNs, QString *error
         if (error) *error = QStringLiteral("Black frame requires an active video pipeline and valid locked stride");
         return false;
     }
+    if (!appSrcHasByteRoom(m_impl->videoSource, m_impl->blackBufferSize,
+                           kVideoAppSrcQueueLimits.maxBytes)) {
+        m_impl->videoQueueDiscontinuity = true;
+        return true;
+    }
     GstBuffer *buffer = gst_buffer_new_allocate(nullptr, m_impl->blackBufferSize, nullptr);
     if (!buffer) {
         if (error) *error = QStringLiteral("Could not allocate black RGBA frame");
@@ -1166,6 +1205,7 @@ bool GstRecordingPipeline::pushBlackFrame(qint64 normalizedPtsNs, QString *error
                                    1, offsets, strides);
     GST_BUFFER_PTS(buffer) = static_cast<GstClockTime>(normalizedPtsNs);
     GST_BUFFER_DTS(buffer) = GST_CLOCK_TIME_NONE;
+    markQueueDiscontinuity(buffer, m_impl->videoQueueDiscontinuity);
     GST_BUFFER_DURATION(buffer) = gst_util_uint64_scale(
         GST_SECOND, static_cast<guint64>(m_impl->config.video.fpsDenominator),
         static_cast<guint64>(m_impl->config.video.fpsNumerator));
@@ -1191,6 +1231,10 @@ bool GstRecordingPipeline::pushAudio(GstSample *sample,
         return false;
     }
     if (!m_impl->validateAudioSample(sample, error)) return false;
+    if (gst_buffer_get_size(gst_sample_get_buffer(sample)) > kAudioAppSrcQueueLimits.maxBytes) {
+        if (error) *error = QStringLiteral("S16LE audio buffer exceeds the recording queue byte limit");
+        return false;
+    }
     if (!m_impl->hasAudio) {
         const QString claimError =
             RecordingFileTransaction::claimOptionalAudioSpool(m_impl->config.audioSpoolPath);

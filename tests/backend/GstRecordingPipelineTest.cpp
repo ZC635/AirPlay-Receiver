@@ -3,12 +3,14 @@
 
 #include <QtTest>
 
+#include <QScopeGuard>
 #include <QSet>
 #include <QTemporaryDir>
 #include <QUrl>
 
 #include <gst/gst.h>
 #include <gst/app/gstappsink.h>
+#include <gst/app/gstappsrc.h>
 #include <gst/pbutils/pbutils.h>
 #include <gst/video/video.h>
 
@@ -291,6 +293,7 @@ private slots:
     void realVideoStartUsesFirstRunnableEncoder();
     void videoOnlyFinalizeCreatesHiddenMp4WithoutAudioBranch();
     void lateAudioCreatesClaimedHiddenSpoolAndPreservesOffset();
+    void audioQueuePressurePreservesFirstSample();
     void audioClaimFailureDoesNotOverwriteForeignFile();
     void blackFrameUsesLockedStrideAndDoesNotMutateBorrowedBuffers();
     void invalidAudioAndDimensionChangeAreRejectedWithoutPush();
@@ -826,7 +829,7 @@ void GstRecordingPipelineTest::lateAudioCreatesClaimedHiddenSpoolAndPreservesOff
     QVERIFY(!created.contains(QStringLiteral("mp4mux")));
     QVERIFY(observations.contains(QStringLiteral("avenc_aac:bitrate=192000")));
     QVERIFY(observations.contains(QStringLiteral("audio-appsrc:block=false")));
-    QVERIFY(observations.contains(QStringLiteral("audio-appsrc:leaky-type=downstream")));
+    QVERIFY(observations.contains(QStringLiteral("audio-appsrc:leaky-type=upstream")));
     QVERIFY(observations.contains(QStringLiteral("audio-appsrc:max-bytes=4194304")));
     QVERIFY(observations.contains(QStringLiteral("audio-appsrc:max-buffers=64")));
     QVERIFY(observations.contains(QStringLiteral("audio-appsrc:max-time=1000000000")));
@@ -857,6 +860,53 @@ void GstRecordingPipelineTest::lateAudioCreatesClaimedHiddenSpoolAndPreservesOff
                                       &videoStart, &audioStart, &error), qPrintable(error));
     QVERIFY(std::llabs(static_cast<qint64>(videoStart)) <= 100'000'000);
     QVERIFY(std::llabs(static_cast<qint64>(audioStart) - origin) <= 100'000'000);
+}
+
+void GstRecordingPipelineTest::audioQueuePressurePreservesFirstSample()
+{
+    ReservedFiles files;
+    GstAppSrc *source = nullptr;
+    GstPad *pad = nullptr;
+    gulong blocked = 0;
+    std::atomic<GstClockTime> firstPts{GST_CLOCK_TIME_NONE};
+    GstRecordingPipelineHooks hooks = availableHooks();
+    hooks.audioSourceConfigured = [&](GstElement *element) {
+        source = GST_APP_SRC(element);
+        pad = gst_element_get_static_pad(element, "src");
+        blocked = gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BLOCK_DOWNSTREAM,
+            [](GstPad *, GstPadProbeInfo *, gpointer) { return GST_PAD_PROBE_OK; }, nullptr, nullptr);
+        gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER,
+            [](GstPad *, GstPadProbeInfo *info, gpointer data) {
+                auto *result = static_cast<std::atomic<GstClockTime> *>(data);
+                result->store(GST_BUFFER_PTS(GST_PAD_PROBE_INFO_BUFFER(info)));
+                return GST_PAD_PROBE_REMOVE;
+            }, &firstPts, nullptr);
+    };
+    GstRecordingPipeline pipeline(hooks);
+    const auto releasePad = qScopeGuard([&] {
+        if (!pad) return;
+        if (blocked) gst_pad_remove_probe(pad, blocked);
+        gst_object_unref(pad);
+    });
+    QString error;
+    GstSample *video = makeVideoSample(640, 360, 0);
+    const bool started = pipeline.start(configFor(files.reservation), video, &error);
+    gst_sample_unref(video);
+    QVERIFY2(started, qPrintable(error));
+
+    constexpr GstClockTime origin = 750 * GST_MSECOND;
+    for (int i = 0; i < 80; ++i) {
+        const GstClockTime pts = origin + i * 10 * GST_MSECOND;
+        GstSample *sample = makeAudioSample(pts);
+        const bool pushed = pipeline.pushAudio(sample, pts, &error);
+        gst_sample_unref(sample);
+        QVERIFY2(pushed, qPrintable(error));
+    }
+    QVERIFY(source && blocked);
+    QCOMPARE(gst_app_src_get_current_level_buffers(source), guint64{64});
+    gst_pad_remove_probe(pad, blocked);
+    blocked = 0;
+    QTRY_COMPARE(firstPts.load(), GstClockTime{0});
 }
 
 void GstRecordingPipelineTest::audioClaimFailureDoesNotOverwriteForeignFile()
