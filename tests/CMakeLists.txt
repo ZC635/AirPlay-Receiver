@@ -304,7 +304,8 @@ add_test(NAME VideoRenderGeometryTest COMMAND VideoRenderGeometryTest)
 
 set(AIRPLAY_STARTUP_ACCEPTANCE_RUNTIME_DIRECTORY
     "${PROJECT_BINARY_DIR}/tr"
-    CACHE PATH "Short ASCII runtime parent for real GStreamer startup fixtures")
+    CACHE PATH "Short ASCII runtime parent for native GStreamer tests")
+file(MAKE_DIRECTORY "${AIRPLAY_STARTUP_ACCEPTANCE_RUNTIME_DIRECTORY}")
 find_program(AIRPLAY_POWERSHELL NAMES powershell pwsh)
 if(AIRPLAY_POWERSHELL)
     add_test(
@@ -766,7 +767,7 @@ if(AIRPLAY_WITH_UXPLAY)
     add_test(NAME GStreamerCacheStorageTest COMMAND GStreamerCacheStorageTest
         -o "${AIRPLAY_CACHE_STORAGE_TEST_REPORT_DIRECTORY}/storage-results.txt,txt")
     set_tests_properties(GStreamerCacheStorageTest PROPERTIES
-        ENVIRONMENT "AIRPLAY_CACHE_STORAGE_TEST_RUNTIME=${PROJECT_BINARY_DIR}/tr"
+        ENVIRONMENT "AIRPLAY_CACHE_STORAGE_TEST_RUNTIME=${AIRPLAY_STARTUP_ACCEPTANCE_RUNTIME_DIRECTORY}"
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${AIRPLAY_QT_BIN_DIR}"
         TIMEOUT 30 RUN_SERIAL TRUE)
 endif()
@@ -784,7 +785,7 @@ if(WIN32 AND AIRPLAY_WITH_UXPLAY)
     add_test(NAME GStreamerCacheProcessTest COMMAND GStreamerCacheProcessTest
         -o "${AIRPLAY_CACHE_PROCESS_TEST_REPORT_DIRECTORY}/task2-process-results.txt,txt")
     set_tests_properties(GStreamerCacheProcessTest PROPERTIES
-        ENVIRONMENT "AIRPLAY_CACHE_PROCESS_TEST_RUNTIME=${PROJECT_BINARY_DIR}/tr;AIRPLAY_CACHE_PROCESS_TEST_REPORT=${AIRPLAY_CACHE_PROCESS_TEST_REPORT_DIRECTORY}"
+        ENVIRONMENT "AIRPLAY_CACHE_PROCESS_TEST_RUNTIME=${AIRPLAY_STARTUP_ACCEPTANCE_RUNTIME_DIRECTORY};AIRPLAY_CACHE_PROCESS_TEST_REPORT=${AIRPLAY_CACHE_PROCESS_TEST_REPORT_DIRECTORY}"
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${AIRPLAY_QT_BIN_DIR}"
         TIMEOUT 120 RUN_SERIAL TRUE)
 endif()
@@ -793,14 +794,14 @@ if(AIRPLAY_WITH_UXPLAY)
     target_link_libraries(GStreamerStartupCacheTest PRIVATE airplay_app_lib Qt6::Test)
     set(AIRPLAY_CACHE_STARTUP_TEST_REPORT_DIRECTORY "${PROJECT_BINARY_DIR}/test-reports/cache-coordinator" CACHE PATH "Coordinator evidence directory")
     add_test(NAME GStreamerStartupCacheTest COMMAND GStreamerStartupCacheTest -o "${AIRPLAY_CACHE_STARTUP_TEST_REPORT_DIRECTORY}/task4-coordinator-results.txt,txt")
-    set_tests_properties(GStreamerStartupCacheTest PROPERTIES ENVIRONMENT "AIRPLAY_CACHE_STARTUP_TEST_RUNTIME=${PROJECT_BINARY_DIR}/tr;AIRPLAY_CACHE_STARTUP_TEST_REPORT_DIRECTORY=${AIRPLAY_CACHE_STARTUP_TEST_REPORT_DIRECTORY}" ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${AIRPLAY_QT_BIN_DIR}" TIMEOUT 120 RUN_SERIAL TRUE)
+    set_tests_properties(GStreamerStartupCacheTest PROPERTIES ENVIRONMENT "AIRPLAY_CACHE_STARTUP_TEST_RUNTIME=${AIRPLAY_STARTUP_ACCEPTANCE_RUNTIME_DIRECTORY};AIRPLAY_CACHE_STARTUP_TEST_REPORT_DIRECTORY=${AIRPLAY_CACHE_STARTUP_TEST_REPORT_DIRECTORY}" ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${AIRPLAY_QT_BIN_DIR}" TIMEOUT 120 RUN_SERIAL TRUE)
 endif()
 
 if(AIRPLAY_WITH_UXPLAY)
     add_executable(GStreamerStartupPresentationTest app/GStreamerStartupPresentationTest.cpp)
     target_link_libraries(GStreamerStartupPresentationTest PRIVATE airplay_app_lib Qt6::Test)
     add_test(NAME GStreamerStartupPresentationTest COMMAND GStreamerStartupPresentationTest -o "${AIRPLAY_STARTUP_GUI_REPORT_DIRECTORY}/GStreamerStartupPresentationTest.txt,txt")
-    set_tests_properties(GStreamerStartupPresentationTest PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;AIRPLAY_CACHE_STARTUP_TEST_RUNTIME=${PROJECT_BINARY_DIR}/tr" ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${AIRPLAY_QT_BIN_DIR}" TIMEOUT 60 RUN_SERIAL TRUE)
+    set_tests_properties(GStreamerStartupPresentationTest PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;AIRPLAY_CACHE_STARTUP_TEST_RUNTIME=${AIRPLAY_STARTUP_ACCEPTANCE_RUNTIME_DIRECTORY}" ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${AIRPLAY_QT_BIN_DIR}" TIMEOUT 60 RUN_SERIAL TRUE)
 endif()
 
 add_executable(HiddenFileLeaseTest backend/HiddenFileLeaseTest.cpp ../src/platform/FileSystemPath.cpp)
