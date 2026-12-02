@@ -1,6 +1,7 @@
 #include <QtTest/QtTest>
 #include <QSignalSpy>
 #include <QImage>
+#include <QScopeGuard>
 #include <QStringList>
 #include <QThread>
 #include <functional>
@@ -313,16 +314,16 @@ private slots:
         VideoFrameBridge bridge(&fakeSource);
         QSignalSpy spy(&bridge, &VideoFrameBridge::frameReady);
 
-        QThread *producer = QThread::create([&] {
+        const std::unique_ptr<QThread> producer(QThread::create([&] {
             for (int value = 1; value <= 3; ++value) {
                 QByteArray pixels(stride * height, static_cast<char>(value));
                 fakeSource.setNextSample({pixels, width, height, stride, "RGBA"});
                 bridge.processFrame();
             }
-        });
+        }));
         producer->start();
+        const auto joinProducer = qScopeGuard([&] { producer->wait(); });
         QVERIFY(producer->wait(1000));
-        delete producer;
 
         QCOMPARE(spy.count(), 0);
         QTRY_COMPARE_WITH_TIMEOUT(spy.count(), 1, 1000);

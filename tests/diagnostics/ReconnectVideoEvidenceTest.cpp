@@ -120,18 +120,21 @@ private slots:
         source.setVideoObservation(context);
         VideoFrameBridge bridge(&source);
         bridge.setVideoObservation(context);
-        std::atomic_int delivered = 0;
+        constexpr guint8 lastFrameMarker = 2;
+        std::atomic_bool deliveredLastFrame = false;
         connect(&bridge, &VideoFrameBridge::frameReady, &bridge, [&](QImage frame) {
-            if (frame.size() == QSize(2, 2)) delivered.fetch_add(1);
+            if (frame.size() == QSize(2, 2) && frame.constBits()[0] == lastFrameMarker)
+                deliveredLastFrame.store(true);
         }, Qt::DirectConnection);
         bridge.start();
         QVERIFY(gst_element_set_state(pipeline, GST_STATE_PLAYING) != GST_STATE_CHANGE_FAILURE);
-        for (int i = 0; i < 2; ++i) {
+        for (guint8 marker = 1; marker <= lastFrameMarker; ++marker) {
             GstBuffer *buffer = gst_buffer_new_allocate(nullptr, 16, nullptr);
             QVERIFY(buffer);
+            gst_buffer_memset(buffer, 0, marker, 16);
             QCOMPARE(gst_app_src_push_buffer(GST_APP_SRC(input), buffer), GST_FLOW_OK);
         }
-        QTRY_VERIFY(delivered.load() >= 1);
+        QTRY_VERIFY(deliveredLastFrame.load());
         context->close("raw_only");
         QCOMPARE(countEvents(sink, "video_first_appsink"), 1);
         QCOMPARE(sink.events.back().fields.value("appsink"), QString("2"));
