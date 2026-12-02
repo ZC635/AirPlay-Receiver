@@ -98,11 +98,43 @@ static void preservesValidUnknownRecordSkipping()
             "known record after unknown RDATA must decode normally");
 }
 
+static void preservesCompressedPtrTargetBeforeRdata()
+{
+    const QByteArray serviceName = "Living Room._airplay._tcp.local.";
+    QMdnsEngine::Record srv;
+    srv.setName(serviceName);
+    srv.setType(QMdnsEngine::SRV);
+    srv.setTarget("receiver.local.");
+    srv.setPort(7000);
+
+    QMdnsEngine::Record ptr;
+    ptr.setName("_airplay._tcp.local.");
+    ptr.setType(QMdnsEngine::PTR);
+    ptr.setTarget(serviceName);
+
+    QMdnsEngine::Message response;
+    response.setResponse(true);
+    response.addRecord(srv);
+    response.addRecord(ptr);
+
+    QByteArray packet;
+    QMdnsEngine::toPacket(response, packet);
+    require(packet.endsWith(QByteArray::fromHex("0002c00c")),
+            "PTR RDATA must contain a pointer to the first record name");
+
+    QMdnsEngine::Message parsed;
+    require(QMdnsEngine::fromPacket(packet, parsed), "compressed PTR record must remain accepted");
+    const auto records = parsed.records();
+    require(records.size() == 2, "both records must be decoded");
+    require(records.at(1).target() == serviceName, "PTR target must resolve before its RDATA");
+}
+
 int main()
 {
     rejectsWrappedUnknownRecord();
     rejectsTruncatedUnknownRecord();
     rejectsKnownLengthMismatch();
     preservesValidUnknownRecordSkipping();
+    preservesCompressedPtrTargetBeforeRdata();
     return 0;
 }
