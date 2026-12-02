@@ -64,16 +64,9 @@ bool packagePluginSource(GstPlugin *plugin, const QString &pluginDirectory,
     if (!filename) {
         return false;
     }
-    const QFileInfo reported(QString::fromUtf8(filename));
-    if (!reported.fileName().endsWith(".dll", Qt::CaseInsensitive) ||
-        reported.fileName().contains(':')) {
-        return false;
-    }
-    const QString source = reported.canonicalFilePath();
-    if (source.isEmpty() || QFileInfo(source).absolutePath().compare(
-            pluginDirectory, Qt::CaseInsensitive) != 0) {
-        return false;
-    }
+    const QString source = DependencyDiagnostics::canonicalPackageGStreamerPluginPath(
+        QString::fromUtf8(filename), pluginDirectory);
+    if (source.isEmpty()) return false;
     if (canonicalSource) {
         *canonicalSource = source;
     }
@@ -295,6 +288,30 @@ bool DependencyDiagnostics::configurePackageLocalGStreamerEnvironment(
     for (const char *name:{"GST_PLUGIN_SCANNER","GST_PLUGIN_SCANNER_1_0"}) setPath(name,QDir(package).filePath("libexec/gstreamer-1.0/gst-plugin-scanner.exe"));
     return true;
 }
+QString DependencyDiagnostics::canonicalPackageGStreamerPluginPath(
+    const QString &pluginPath, const QString &canonicalPluginDirectory)
+{
+    const QFileInfo reported(pluginPath);
+    if (!reported.isAbsolute() || !reported.isFile() || reported.isSymLink() ||
+        !reported.fileName().endsWith(".dll", Qt::CaseInsensitive) ||
+        reported.fileName().contains(':')) {
+        return {};
+    }
+#ifdef Q_OS_WIN
+    constexpr Qt::CaseSensitivity pathCase = Qt::CaseInsensitive;
+#else
+    constexpr Qt::CaseSensitivity pathCase = Qt::CaseSensitive;
+#endif
+    const QString source = reported.canonicalFilePath();
+    // GStreamer opens the recorded filename itself. It must identify the same
+    // direct path checked here, including the location of the file's parent.
+    if (source.isEmpty() || source.compare(QDir::fromNativeSeparators(pluginPath), pathCase) != 0 ||
+        QFileInfo(source).absolutePath().compare(canonicalPluginDirectory, pathCase) != 0) {
+        return {};
+    }
+    return source;
+}
+
 GStreamerPluginReadiness DependencyDiagnostics::checkPackageGStreamerPluginReadiness(const QString &packageDirectory) {
 #if AIRPLAY_WITH_UXPLAY
     GError *error=nullptr;

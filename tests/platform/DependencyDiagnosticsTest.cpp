@@ -141,6 +141,23 @@ private slots:
         QVERIFY(messages.join('\n').contains("UxPlay"));
     }
 
+    void packagedPluginMustUseItsDirectAbsolutePath() {
+        QTemporaryDir package(QDir::current().filePath("airplay-plugin-path-XXXXXX"));
+        QVERIFY(package.isValid());
+        const QString plugin = package.filePath("gstreamer-plugins/libgstapp.dll");
+        createStandaloneRuntimeFixture(package.path(), {"gstreamer-plugins/libgstapp.dll"});
+        const QString directory = QFileInfo(plugin).dir().canonicalPath();
+        QCOMPARE(DependencyDiagnostics::canonicalPackageGStreamerPluginPath(plugin, directory),
+                 QFileInfo(plugin).canonicalFilePath());
+
+        const QString relative = QDir::current().relativeFilePath(plugin);
+        QVERIFY(QDir::isRelativePath(relative));
+        QVERIFY(DependencyDiagnostics::canonicalPackageGStreamerPluginPath(relative, directory).isEmpty());
+        QVERIFY(QDir().mkpath(package.filePath("gstreamer-plugins/directory.dll")));
+        QVERIFY(DependencyDiagnostics::canonicalPackageGStreamerPluginPath(
+            package.filePath("gstreamer-plugins/directory.dll"), directory).isEmpty());
+    }
+
     void gstreamerPluginReadinessAcceptsCompleteCoreSet() {
         const QStringList available{"app", "libav", "playback", "autodetect", "videoparsersbad"};
         const auto result = DependencyDiagnostics::checkGStreamerPluginReadiness(
