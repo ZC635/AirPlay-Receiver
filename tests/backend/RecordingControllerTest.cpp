@@ -13,6 +13,7 @@
 #include <gst/pbutils/pbutils.h>
 #include <gst/video/video.h>
 
+#include <QScopeGuard>
 #include <QUrl>
 
 #include <atomic>
@@ -1087,6 +1088,60 @@ private slots:
         const RecordingResult result = qvariant_cast<RecordingResult>(
             finishedSpy.constFirst().constFirst());
         QVERIFY(!result.warning.isEmpty());
+    }
+
+    void outOfEnvelopeDimensionChangeFinalizesAtTheQueuedBoundary_data()
+    {
+        QTest::addColumn<int>("changedWidth");
+        QTest::addColumn<int>("changedHeight");
+        QTest::addColumn<int>("changedFrameRate");
+        QTest::newRow("above-resolution-limit") << 1920 << 1080 << 30;
+        QTest::newRow("above-frame-rate-limit") << 960 << 540 << 60;
+    }
+
+    void outOfEnvelopeDimensionChangeFinalizesAtTheQueuedBoundary()
+    {
+        QFETCH(int, changedWidth);
+        QFETCH(int, changedHeight);
+        QFETCH(int, changedFrameRate);
+        FakeEnvironment environment;
+        environment.blockPipelineStart.store(true, std::memory_order_release);
+        RecordingController controller(1280, 720, 30, environment.hooks());
+        const auto releasePipelineStart = qScopeGuard([&] {
+            environment.releasePipelineStart.store(true, std::memory_order_release);
+        });
+        observeVideo(controller);
+        QSignalSpy finishedSpy(&controller, &RecordingController::finished);
+        QVERIFY(controller.start({QStringLiteral("C:/recordings"), RecordingFormat::Mp4}).accepted);
+
+        GstSample *first = makeVideoSample(1280, 720, 0);
+        QVERIFY(controller.tryEnqueueVideoSample(first));
+        gst_sample_unref(first);
+        QTRY_VERIFY(environment.pipelineStartEntered.load(std::memory_order_acquire));
+
+        GstSample *beforeBoundary = makeVideoSample(1280, 720, GST_SECOND);
+        QVERIFY(controller.tryEnqueueVideoSample(beforeBoundary));
+        gst_sample_unref(beforeBoundary);
+        GstSample *rateOnly = makeVideoSample(1280, 720, 2 * GST_SECOND, "RGBA", 60);
+        QVERIFY(!controller.tryEnqueueVideoSample(rateOnly));
+        gst_sample_unref(rateOnly);
+        GstSample *changed = makeVideoSample(
+            changedWidth, changedHeight, 3 * GST_SECOND, "RGBA", changedFrameRate);
+        QVERIFY(!controller.tryEnqueueVideoSample(changed));
+        QCOMPARE(GST_MINI_OBJECT_REFCOUNT_VALUE(changed), 1);
+        gst_sample_unref(changed);
+        GstSample *afterBoundary = makeVideoSample(1280, 720, 4 * GST_SECOND);
+        QVERIFY(controller.tryEnqueueVideoSample(afterBoundary));
+        gst_sample_unref(afterBoundary);
+
+        environment.releasePipelineStart.store(true, std::memory_order_release);
+        QTRY_COMPARE_WITH_TIMEOUT(finishedSpy.count(), 1, 1000);
+        QCOMPARE(controller.state(), RecordingState::Idle);
+        QCOMPARE(environment.pushedVideoPts(), QVector<qint64>{GST_SECOND});
+        QCOMPARE(environment.finalizeCount(), 1);
+        const RecordingResult result = qvariant_cast<RecordingResult>(
+            finishedSpy.constFirst().constFirst());
+        QVERIFY(result.warning.contains(QStringLiteral("video dimensions changed")));
     }
 
     void dimensionBoundaryRejectsProducerAlreadyInsideTapCallback()

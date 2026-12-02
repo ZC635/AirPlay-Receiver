@@ -39,14 +39,10 @@ QString exceptionError(const QString &operation)
 }
 
 bool parseVideoDescription(GstSample *sample,
-                           const RecordingVideoResourceEnvelope &envelope,
                            RecordingVideoDescription *description,
                            gsize *bufferBytes = nullptr)
 {
-    if (!sample || !description ||
-        !recordingVideoResourceEnvelopeIsValid(envelope)) {
-        return false;
-    }
+    if (!sample || !description) return false;
     GstCaps *caps = gst_sample_get_caps(sample);
     GstBuffer *buffer = gst_sample_get_buffer(sample);
     if (!caps || gst_caps_is_empty(caps) || gst_caps_is_any(caps) || !buffer ||
@@ -63,19 +59,13 @@ bool parseVideoDescription(GstSample *sample,
 
     RecordingVideoDescription parsed;
     if (!gst_structure_get_int(structure, "width", &parsed.width) ||
-        !gst_structure_get_int(structure, "height", &parsed.height) ||
-        !recordingVideoDimensionsFitEnvelope(parsed.width, parsed.height, envelope)) {
+        !gst_structure_get_int(structure, "height", &parsed.height)) {
         return false;
     }
     if (!gst_structure_get_fraction(structure, "framerate", &parsed.fpsNumerator,
                                     &parsed.fpsDenominator)) {
         parsed.fpsNumerator = 0;
         parsed.fpsDenominator = 1;
-    }
-    if (!recordingVideoFrameRateFitsEnvelope(parsed.fpsNumerator,
-                                             parsed.fpsDenominator,
-                                             envelope)) {
-        return false;
     }
     if (!gst_structure_get_fraction(structure, "pixel-aspect-ratio",
                                     &parsed.pixelAspectNumerator,
@@ -91,6 +81,14 @@ bool parseVideoDescription(GstSample *sample,
     *description = parsed;
     if (bufferBytes) *bufferBytes = layout.bufferBytes;
     return true;
+}
+
+bool videoDescriptionFitsEnvelope(const RecordingVideoDescription &description,
+                                  const RecordingVideoResourceEnvelope &envelope)
+{
+    return recordingVideoDimensionsFitEnvelope(description.width, description.height, envelope) &&
+           recordingVideoFrameRateFitsEnvelope(description.fpsNumerator,
+                                               description.fpsDenominator, envelope);
 }
 
 bool isAudioSample(GstSample *sample)
@@ -193,6 +191,8 @@ struct VideoEnvelope {
     GstSample *sample = nullptr;
     qint64 arrivalNanoseconds = -1;
     gsize bufferBytes = 0;
+    RecordingVideoDescription changedDescription{};
+    quint64 dimensionChangeGeneration = 0;
 };
 
 class VideoEnvelopeQueue final {
@@ -208,7 +208,8 @@ public:
     }
 
     bool tryPushBorrowed(GstSample *sample, qint64 arrivalNanoseconds,
-                         gsize bufferBytes, quint64 byteCapacity) noexcept
+                         gsize bufferBytes, quint64 byteCapacity,
+                         const RecordingVideoDescription &description) noexcept
     {
         if (!sample || arrivalNanoseconds < 0 || bufferBytes == 0 ||
             m_capacity <= 0 || byteCapacity == 0) {
@@ -228,6 +229,30 @@ public:
             return false;
         }
         m_queuedBytes += static_cast<quint64>(bufferBytes);
+        if (m_firstFrameWidth == 0) {
+            m_firstFrameWidth = description.width;
+            m_firstFrameHeight = description.height;
+        }
+        return true;
+    }
+
+    bool tryPushDimensionChange(const RecordingVideoDescription &description,
+                                quint64 generation) noexcept
+    {
+        QMutexLocker locker(&m_mutex);
+        if (m_firstFrameWidth == 0 ||
+            (m_firstFrameWidth == description.width && m_firstFrameHeight == description.height)) {
+            return false;
+        }
+        if (m_hasPendingDimensionChange) return true;
+
+        // Reserve one FIFO entry for this boundary even when the frame queue is full.
+        try {
+            m_samples.push_back({nullptr, -1, 0, description, generation});
+        } catch (...) {
+            return false;
+        }
+        m_hasPendingDimensionChange = true;
         return true;
     }
 
@@ -238,6 +263,7 @@ public:
         const VideoEnvelope sample = m_samples.front();
         m_samples.pop_front();
         m_queuedBytes -= static_cast<quint64>(sample.bufferBytes);
+        if (sample.dimensionChangeGeneration != 0) m_hasPendingDimensionChange = false;
         return sample;
     }
 
@@ -248,9 +274,12 @@ public:
             QMutexLocker locker(&m_mutex);
             samples.swap(m_samples);
             m_queuedBytes = 0;
+            m_firstFrameWidth = 0;
+            m_firstFrameHeight = 0;
+            m_hasPendingDimensionChange = false;
         }
         for (const VideoEnvelope &sample : samples) {
-            gst_sample_unref(sample.sample);
+            if (sample.sample) gst_sample_unref(sample.sample);
         }
     }
 
@@ -265,6 +294,9 @@ private:
     mutable QMutex m_mutex;
     std::deque<VideoEnvelope> m_samples;
     quint64 m_queuedBytes = 0;
+    int m_firstFrameWidth = 0;
+    int m_firstFrameHeight = 0;
+    bool m_hasPendingDimensionChange = false;
 };
 
 class RecordingWorker final : public QObject {
@@ -356,10 +388,8 @@ public:
         while (m_active && !m_finalizing && processed < DrainBatchSize) {
             bool madeProgress = false;
             VideoEnvelope video = m_videoQueue->tryPopOwned();
-            if (video.sample) {
-                dimensionBoundary = processVideo(video.sample,
-                                                 video.arrivalNanoseconds);
-                gst_sample_unref(video.sample);
+            if (video.sample || video.dimensionChangeGeneration != 0) {
+                dimensionBoundary = processVideoEnvelope(video);
                 ++processed;
                 madeProgress = true;
                 if (dimensionBoundary || !m_active || m_finalizing ||
@@ -521,10 +551,32 @@ private:
         }
     }
 
+    bool processVideoEnvelope(const VideoEnvelope &video)
+    {
+        if (!video.sample) {
+            return video.dimensionChangeGeneration == m_generation &&
+                   processDimensionChange(video.changedDescription);
+        }
+        const bool dimensionBoundary = processVideo(video.sample, video.arrivalNanoseconds);
+        gst_sample_unref(video.sample);
+        return dimensionBoundary;
+    }
+
+    bool processDimensionChange(const RecordingVideoDescription &description)
+    {
+        if (!m_pipelineStarted || !m_timeline.dimensionsChanged(description)) return false;
+        m_accepting->store(false, std::memory_order_release);
+        m_warning = QStringLiteral("Recording saved because video dimensions changed; saved file: %1")
+                        .arg(m_reservation.finalPath);
+        notifyFinalizing();
+        return true;
+    }
+
     bool processVideo(GstSample *sample, qint64 arrival)
     {
         RecordingVideoDescription description;
-        if (!parseVideoDescription(sample, m_videoEnvelope, &description)) return false;
+        if (!parseVideoDescription(sample, &description) ||
+            !videoDescriptionFitsEnvelope(description, m_videoEnvelope)) return false;
         const qint64 pts = samplePts(sample);
         if (arrival < 0) return false;
 
@@ -561,13 +613,7 @@ private:
             return false;
         }
 
-        if (m_timeline.dimensionsChanged(description)) {
-            m_accepting->store(false, std::memory_order_release);
-            m_warning = QStringLiteral("Recording saved because video dimensions changed; saved file: %1")
-                            .arg(m_reservation.finalPath);
-            notifyFinalizing();
-            return true;
-        }
+        if (processDimensionChange(description)) return true;
         const std::optional<qint64> normalized = m_timeline.normalizeVideo(pts, arrival);
         if (!normalized.has_value()) return false;
         QString error;
@@ -608,10 +654,8 @@ private:
             if (videosRemaining > 0) {
                 VideoEnvelope video = m_videoQueue->tryPopOwned();
                 --videosRemaining;
-                if (video.sample) {
-                    dimensionBoundary = processVideo(video.sample,
-                                                     video.arrivalNanoseconds);
-                    gst_sample_unref(video.sample);
+                if (video.sample || video.dimensionChangeGeneration != 0) {
+                    dimensionBoundary = processVideoEnvelope(video);
                 }
                 if (dimensionBoundary || !m_active || m_finalizing) break;
             }
@@ -1065,14 +1109,12 @@ void RecordingController::acknowledgeResult()
 
 bool RecordingController::tryEnqueueVideoSample(GstSample *borrowedSample) noexcept
 {
-    const RecordingVideoResourceEnvelope currentEnvelope = d->currentVideoEnvelope();
     RecordingVideoDescription description;
     gsize bufferBytes = 0;
-    if (!parseVideoDescription(borrowedSample, currentEnvelope,
-                               &description, &bufferBytes)) {
-        return false;
+    if (!parseVideoDescription(borrowedSample, &description, &bufferBytes)) return false;
+    if (videoDescriptionFitsEnvelope(description, d->currentVideoEnvelope())) {
+        setAvailabilityFromAnyThread(true);
     }
-    setAvailabilityFromAnyThread(true);
     if (!d->accepting.load(std::memory_order_acquire) ||
         state() != RecordingState::Recording) {
         return false;
@@ -1080,35 +1122,37 @@ bool RecordingController::tryEnqueueVideoSample(GstSample *borrowedSample) noexc
     const quint64 sessionToken = d->acceptingGeneration.load(std::memory_order_acquire);
     if (sessionToken == 0) return false;
     const RecordingVideoResourceEnvelope activeEnvelope = d->activeVideoEnvelope();
-    if (!parseVideoDescription(borrowedSample, activeEnvelope,
-                               &description, &bufferBytes)) {
-        return false;
-    }
-    const quint64 perFrameByteLimit = recordingVideoEnvelopeByteLimit(activeEnvelope);
-    if (perFrameByteLimit == 0 ||
-        perFrameByteLimit > std::numeric_limits<quint64>::max() /
-                                VideoQueueByteBudgetFrames) {
-        return false;
-    }
-    const quint64 queueByteCapacity = perFrameByteLimit *
-                                      VideoQueueByteBudgetFrames;
+    const bool capsOnly = !videoDescriptionFitsEnvelope(description, activeEnvelope);
     qint64 arrival = -1;
-    try {
-        arrival = d->hooks.monotonicNanoseconds();
-    } catch (...) {
-        return false;
+    quint64 queueByteCapacity = 0;
+    if (!capsOnly) {
+        const quint64 perFrameByteLimit = recordingVideoEnvelopeByteLimit(activeEnvelope);
+        if (perFrameByteLimit == 0 ||
+            perFrameByteLimit > std::numeric_limits<quint64>::max() /
+                                    VideoQueueByteBudgetFrames) {
+            return false;
+        }
+        queueByteCapacity = perFrameByteLimit * VideoQueueByteBudgetFrames;
+        try {
+            arrival = d->hooks.monotonicNanoseconds();
+        } catch (...) {
+            return false;
+        }
+        if (arrival < 0) return false;
     }
-    if (arrival < 0) return false;
     {
         std::unique_lock<QMutex> locker(d->queueGate, std::try_to_lock);
         if (!locker.owns_lock()) return false;
         if (!d->accepting.load(std::memory_order_acquire) ||
             state() != RecordingState::Recording ||
-            d->acceptingGeneration.load(std::memory_order_acquire) != sessionToken ||
-            !d->videoQueue.tryPushBorrowed(borrowedSample, arrival,
-                                           bufferBytes, queueByteCapacity)) {
+            d->acceptingGeneration.load(std::memory_order_acquire) != sessionToken) {
             return false;
         }
+        const bool queued = capsOnly
+            ? d->videoQueue.tryPushDimensionChange(description, sessionToken)
+            : d->videoQueue.tryPushBorrowed(borrowedSample, arrival, bufferBytes,
+                                            queueByteCapacity, description);
+        if (!queued) return false;
     }
     bool expected = false;
     if (d->drainScheduled.compare_exchange_strong(
@@ -1120,7 +1164,7 @@ bool RecordingController::tryEnqueueVideoSample(GstSample *borrowedSample) noexc
         QMetaObject::invokeMethod(d->worker, [worker = d->worker] { worker->drain(); },
                                   Qt::QueuedConnection);
     }
-    return true;
+    return !capsOnly;
 }
 
 bool RecordingController::tryEnqueueAudioSample(GstSample *borrowedSample) noexcept
