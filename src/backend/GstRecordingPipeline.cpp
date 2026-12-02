@@ -583,6 +583,7 @@ public:
             destroyPipeline(QStringLiteral("video-spool"), pipeline);
             return false;
         }
+        if (hooks.appSrcConfigured) hooks.appSrcConfigured(QStringLiteral("video"), source);
         HiddenFileLease visibility(config.videoSpoolPath);
         if (!visibility.makeVisible(error)) {
             destroyPipeline(QStringLiteral("video-spool"), pipeline);
@@ -782,7 +783,7 @@ public:
             gst_object_unref(pipeline);
             return false;
         }
-        if (hooks.audioSourceConfigured) hooks.audioSourceConfigured(source);
+        if (hooks.appSrcConfigured) hooks.appSrcConfigured(QStringLiteral("audio"), source);
         HiddenFileLease visibility(config.audioSpoolPath);
         if (!visibility.makeVisible(error)) {
             gst_element_set_state(pipeline, GST_STATE_NULL);

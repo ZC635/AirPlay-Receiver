@@ -870,7 +870,8 @@ void GstRecordingPipelineTest::audioQueuePressurePreservesFirstSample()
     gulong blocked = 0;
     std::atomic<GstClockTime> firstPts{GST_CLOCK_TIME_NONE};
     GstRecordingPipelineHooks hooks = availableHooks();
-    hooks.audioSourceConfigured = [&](GstElement *element) {
+    hooks.appSrcConfigured = [&](const QString &track, GstElement *element) {
+        if (track != QStringLiteral("audio")) return;
         source = GST_APP_SRC(element);
         pad = gst_element_get_static_pad(element, "src");
         blocked = gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BLOCK_DOWNSTREAM,
