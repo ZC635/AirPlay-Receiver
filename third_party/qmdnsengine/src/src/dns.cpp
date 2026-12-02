@@ -35,9 +35,10 @@ namespace QMdnsEngine
 {
 
 template<class T>
-bool parseInteger(const QByteArray &packet, quint16 &offset, T &value)
+bool parseInteger(const QByteArray &packet, qsizetype &offset, T &value)
 {
-    if (offset + sizeof(T) > static_cast<unsigned int>(packet.length())) {
+    if (offset < 0 || offset > packet.size() ||
+            static_cast<qsizetype>(sizeof(T)) > packet.size() - offset) {
         return false;  // out-of-bounds
     }
     value = qFromBigEndian<T>(reinterpret_cast<const uchar*>(packet.constData() + offset));
@@ -53,13 +54,14 @@ void writeInteger(QByteArray &packet, quint16 &offset, T value)
     offset += sizeof(T);
 }
 
-bool parseName(const QByteArray &packet, quint16 &offset, QByteArray &name)
+static bool parseNameInternal(const QByteArray &packet, qsizetype &offset, QByteArray &name,
+                              qsizetype nameEnd)
 {
-    quint16 offsetEnd = 0;
-    quint16 offsetPtr = offset;
+    qsizetype offsetEnd = -1;
+    qsizetype offsetPtr = offset;
     forever {
         quint8 nBytes;
-        if (!parseInteger<quint8>(packet, offset, nBytes)) {
+        if (offset >= nameEnd || !parseInteger<quint8>(packet, offset, nBytes)) {
             return false;
         }
         if (!nBytes) {
@@ -67,8 +69,8 @@ bool parseName(const QByteArray &packet, quint16 &offset, QByteArray &name)
         }
         switch (nBytes & 0xc0) {
         case 0x00:
-            if (offset + nBytes > packet.length()) {
-                return false;  // length exceeds message
+            if (nBytes > nameEnd - offset) {
+                return false;  // label extends beyond the current name boundary
             }
             name.append(packet.mid(offset, nBytes));
             name.append('.');
@@ -78,7 +80,7 @@ bool parseName(const QByteArray &packet, quint16 &offset, QByteArray &name)
         {
             quint8 nBytes2;
             quint16 newOffset;
-            if (!parseInteger<quint8>(packet, offset, nBytes2)) {
+            if (offset >= nameEnd || !parseInteger<quint8>(packet, offset, nBytes2)) {
                 return false;
             }
             newOffset = ((nBytes & ~0xc0) << 8) | nBytes2;
@@ -86,8 +88,10 @@ bool parseName(const QByteArray &packet, quint16 &offset, QByteArray &name)
                 return false;  // prevent infinite loop
             }
             offsetPtr = newOffset;
-            if (!offsetEnd) {
+            if (offsetEnd < 0) {
                 offsetEnd = offset;
+                // Compression pointers can refer to names outside this record.
+                nameEnd = packet.size();
             }
             offset = newOffset;
             break;
@@ -96,9 +100,19 @@ bool parseName(const QByteArray &packet, quint16 &offset, QByteArray &name)
             return false;  // no other types supported
         }
     }
-    if (offsetEnd) {
+    if (offsetEnd >= 0) {
         offset = offsetEnd;
     }
+    return true;
+}
+
+bool parseName(const QByteArray &packet, quint16 &offset, QByteArray &name)
+{
+    qsizetype cursor = offset;
+    if (!parseNameInternal(packet, cursor, name, packet.size()) || cursor > 0xffff) {
+        return false;
+    }
+    offset = static_cast<quint16>(cursor);
     return true;
 }
 
@@ -126,18 +140,22 @@ void writeName(QByteArray &packet, quint16 &offset, const QByteArray &name, QMap
     writeInteger<quint8>(packet, offset, 0);
 }
 
-bool parseRecord(const QByteArray &packet, quint16 &offset, Record &record)
+static bool parseRecordInternal(const QByteArray &packet, qsizetype &offset, Record &record)
 {
     QByteArray name;
     quint16 type, class_, dataLen;
     quint32 ttl;
-    if (!parseName(packet, offset, name) ||
+    if (!parseNameInternal(packet, offset, name, packet.size()) ||
             !parseInteger<quint16>(packet, offset, type) ||
             !parseInteger<quint16>(packet, offset, class_) ||
             !parseInteger<quint32>(packet, offset, ttl) ||
             !parseInteger<quint16>(packet, offset, dataLen)) {
         return false;
     }
+    if (dataLen > packet.size() - offset) {
+        return false;
+    }
+    const qsizetype rdataEnd = offset + dataLen;
     record.setName(name);
     record.setType(type);
     record.setFlushCache(class_ & 0x8000);
@@ -146,7 +164,8 @@ bool parseRecord(const QByteArray &packet, quint16 &offset, Record &record)
     case A:
     {
         quint32 ipv4Addr;
-        if (!parseInteger<quint32>(packet, offset, ipv4Addr)) {
+        if (dataLen != sizeof(ipv4Addr) ||
+                !parseInteger<quint32>(packet, offset, ipv4Addr)) {
             return false;
         }
         record.setAddress(QHostAddress(ipv4Addr));
@@ -154,7 +173,7 @@ bool parseRecord(const QByteArray &packet, quint16 &offset, Record &record)
     }
     case AAAA:
     {
-        if (offset + 16 > packet.length()) {
+        if (dataLen != 16) {
             return false;
         }
         record.setAddress(QHostAddress(
@@ -168,11 +187,12 @@ bool parseRecord(const QByteArray &packet, quint16 &offset, Record &record)
         QByteArray nextDomainName;
         quint8 number;
         quint8 length;
-        if (!parseName(packet, offset, nextDomainName) ||
+        if (!parseNameInternal(packet, offset, nextDomainName, rdataEnd) ||
+                rdataEnd - offset < 2 ||
                 !parseInteger<quint8>(packet, offset, number) ||
                 !parseInteger<quint8>(packet, offset, length) ||
                 number != 0 ||
-                offset + length > packet.length()) {
+                length > rdataEnd - offset) {
             return false;
         }
         Bitmap bitmap;
@@ -185,7 +205,7 @@ bool parseRecord(const QByteArray &packet, quint16 &offset, Record &record)
     case PTR:
     {
         QByteArray target;
-        if (!parseName(packet, offset, target)) {
+        if (!parseNameInternal(packet, offset, target, rdataEnd)) {
             return false;
         }
         record.setTarget(target);
@@ -195,10 +215,11 @@ bool parseRecord(const QByteArray &packet, quint16 &offset, Record &record)
     {
         quint16 priority, weight, port;
         QByteArray target;
-        if (!parseInteger<quint16>(packet, offset, priority) ||
+        if (rdataEnd - offset < 6 ||
+                !parseInteger<quint16>(packet, offset, priority) ||
                 !parseInteger<quint16>(packet, offset, weight) ||
                 !parseInteger<quint16>(packet, offset, port) ||
-                !parseName(packet, offset, target)) {
+                !parseNameInternal(packet, offset, target, rdataEnd)) {
             return false;
         }
         record.setPriority(priority);
@@ -209,18 +230,17 @@ bool parseRecord(const QByteArray &packet, quint16 &offset, Record &record)
     }
     case TXT:
     {
-        quint16 start = offset;
-        while (offset < start + dataLen) {
+        while (offset < rdataEnd) {
             quint8 nBytes;
             if (!parseInteger<quint8>(packet, offset, nBytes) ||
-                    offset + nBytes > packet.length()) {
+                    nBytes > rdataEnd - offset) {
                 return false;
-            }
-            if (nBytes == 0) {
-                break;
             }
             QByteArray attr(packet.constData() + offset, nBytes);
             offset += nBytes;
+            if (nBytes == 0) {
+                continue;
+            }
             int splitIndex = attr.indexOf('=');
             if (splitIndex == -1) {
                 record.addAttribute(attr, QByteArray());
@@ -231,9 +251,19 @@ bool parseRecord(const QByteArray &packet, quint16 &offset, Record &record)
         break;
     }
     default:
-        offset += dataLen;
+        offset = rdataEnd;
         break;
     }
+    return offset == rdataEnd;
+}
+
+bool parseRecord(const QByteArray &packet, quint16 &offset, Record &record)
+{
+    qsizetype cursor = offset;
+    if (!parseRecordInternal(packet, cursor, record) || cursor > 0xffff) {
+        return false;
+    }
+    offset = static_cast<quint16>(cursor);
     return true;
 }
 
@@ -297,7 +327,7 @@ void writeRecord(QByteArray &packet, quint16 &offset, Record &record, QMap<QByte
 
 bool fromPacket(const QByteArray &packet, Message &message)
 {
-    quint16 offset = 0;
+    qsizetype offset = 0;
     quint16 transactionId, flags, nQuestion, nAnswer, nAuthority, nAdditional;
     if (!parseInteger<quint16>(packet, offset, transactionId) ||
             !parseInteger<quint16>(packet, offset, flags) ||
@@ -307,13 +337,21 @@ bool fromPacket(const QByteArray &packet, Message &message)
             !parseInteger<quint16>(packet, offset, nAdditional)) {
         return false;
     }
+    constexpr qsizetype MinimumQuestionSize = 5; // root name, type, and class
+    constexpr qsizetype MinimumRecordSize = 11; // root name and fixed record header
+    const qsizetype nRecord = static_cast<qsizetype>(nAnswer) + nAuthority + nAdditional;
+    const qsizetype minimumSize = static_cast<qsizetype>(nQuestion) * MinimumQuestionSize +
+            nRecord * MinimumRecordSize;
+    if (minimumSize > packet.size() - offset) {
+        return false;
+    }
     message.setTransactionId(transactionId);
     message.setResponse(flags & 0x8400);
     message.setTruncated(flags & 0x0200);
     for (int i = 0; i < nQuestion; ++i) {
         QByteArray name;
         quint16 type, class_;
-        if (!parseName(packet, offset, name) ||
+        if (!parseNameInternal(packet, offset, name, packet.size()) ||
                 !parseInteger<quint16>(packet, offset, type) ||
                 !parseInteger<quint16>(packet, offset, class_)) {
             return false;
@@ -324,10 +362,9 @@ bool fromPacket(const QByteArray &packet, Message &message)
         query.setUnicastResponse(class_ & 0x8000);
         message.addQuery(query);
     }
-    quint16 nRecord = nAnswer + nAuthority + nAdditional;
-    for (int i = 0; i < nRecord; ++i) {
+    for (qsizetype i = 0; i < nRecord; ++i) {
         Record record;
-        if (!parseRecord(packet, offset, record)) {
+        if (!parseRecordInternal(packet, offset, record)) {
             return false;
         }
         message.addRecord(record);
