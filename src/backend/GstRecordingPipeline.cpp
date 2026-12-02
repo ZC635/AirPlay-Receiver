@@ -2,6 +2,7 @@
 #include "backend/RecordingFileTransaction.h"
 #include "backend/HiddenFileLease.h"
 #include "backend/GstFileLocation.h"
+#include "backend/RecordingVideoSample.h"
 
 #include <QDir>
 #include <QFile>
@@ -300,7 +301,7 @@ bool configureBoundedAppSrc(GstElement *source,
 bool sampleHasVideoCaps(GstSample *sample,
                         const RecordingVideoDescription &expected,
                         int *stride,
-                        gsize *bufferSize,
+                        gsize *frameBytes,
                         QString *error)
 {
     if (!sample || !gst_sample_get_caps(sample) || !gst_sample_get_buffer(sample)) {
@@ -325,15 +326,13 @@ bool sampleHasVideoCaps(GstSample *sample,
         }
         return false;
     }
-    const GstVideoMeta *meta = gst_buffer_get_video_meta(gst_sample_get_buffer(sample));
-    const int detectedStride = meta && meta->stride[0] > 0 ? meta->stride[0] : width * 4;
-    const gsize size = gst_buffer_get_size(gst_sample_get_buffer(sample));
-    if (detectedStride < width * 4 || size < static_cast<gsize>(detectedStride) * height) {
-        if (error) *error = QStringLiteral("RGBA video buffer is smaller than its dimensions and stride");
+    RecordingVideoBufferLayout layout;
+    if (!recordingVideoBufferLayout(gst_sample_get_buffer(sample), width, height,
+                                    &layout, error)) {
         return false;
     }
-    if (stride) *stride = detectedStride;
-    if (bufferSize) *bufferSize = size;
+    if (stride) *stride = layout.stride;
+    if (frameBytes) *frameBytes = layout.frameBytes;
     return true;
 }
 
@@ -626,8 +625,13 @@ public:
             return false;
         }
         int sampleStride = 0;
-        gsize sampleSize = 0;
-        if (!sampleHasVideoCaps(sample, config.video, &sampleStride, &sampleSize, error)) return false;
+        gsize sampleFrameBytes = 0;
+        if (!sampleHasVideoCaps(sample, config.video, &sampleStride,
+                                &sampleFrameBytes, error)) {
+            return false;
+        }
+        GstBuffer *input = gst_sample_get_buffer(sample);
+        const gsize sampleSize = gst_buffer_get_size(input);
         if (sampleSize > kVideoAppSrcQueueLimits.maxBytes) {
             if (error) *error = QStringLiteral("RGBA video buffer exceeds the recording queue byte limit");
             return false;
@@ -636,7 +640,7 @@ public:
             videoQueueDiscontinuity = true;
             return true;
         }
-        GstBuffer *copy = gst_buffer_copy_deep(gst_sample_get_buffer(sample));
+        GstBuffer *copy = gst_buffer_copy_deep(input);
         if (!copy) {
             if (error) *error = QStringLiteral("Could not copy RGBA video buffer");
             return false;
@@ -651,7 +655,7 @@ public:
             return false;
         }
         stride = sampleStride;
-        blackBufferSize = sampleSize;
+        blackBufferSize = sampleFrameBytes;
         return true;
     }
 
@@ -1111,13 +1115,16 @@ bool GstRecordingPipeline::start(const GstRecordingPipelineConfig &config,
         return false;
     }
     int stride = 0;
-    gsize size = 0;
-    if (!sampleHasVideoCaps(firstVideoSample, config.video, &stride, &size, error)) return false;
+    gsize frameBytes = 0;
+    if (!sampleHasVideoCaps(firstVideoSample, config.video, &stride,
+                            &frameBytes, error)) {
+        return false;
+    }
     m_impl->config = config;
     m_impl->hasAudio = false;
     m_impl->audioOriginPts = -1;
     m_impl->stride = stride;
-    m_impl->blackBufferSize = size;
+    m_impl->blackBufferSize = frameBytes;
     QStringList candidates;
     if (capabilities.readyEncoders.contains(config.preferredEncoder)) {
         candidates.append(config.preferredEncoder);

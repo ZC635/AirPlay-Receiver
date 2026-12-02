@@ -1,5 +1,6 @@
 #include "backend/GstRecordingPipeline.h"
 #include "backend/RecordingFileTransaction.h"
+#include "backend/RecordingVideoSample.h"
 
 #include <QtTest>
 
@@ -53,11 +54,14 @@ GstRecordingPipelineHooks availableHooks(QSet<QString> factories = kRequiredFact
     return hooks;
 }
 
-GstSample *makeVideoSample(int width, int height, GstClockTime pts, int requestedStride = 0)
+GstSample *makeVideoSample(int width, int height, GstClockTime pts,
+                           int requestedStride = 0, gsize trailingBytes = 0)
 {
     const int stride = requestedStride > 0 ? requestedStride : width * 4;
     GstBuffer *buffer = gst_buffer_new_allocate(
-        nullptr, static_cast<gsize>(stride) * static_cast<gsize>(height), nullptr);
+        nullptr, static_cast<gsize>(stride) * static_cast<gsize>(height) +
+                     trailingBytes,
+        nullptr);
     GST_BUFFER_PTS(buffer) = pts;
     GST_BUFFER_DURATION(buffer) = GST_SECOND / 30;
     if (requestedStride > 0) {
@@ -296,6 +300,7 @@ private slots:
     void audioQueuePressurePreservesFirstSample();
     void audioClaimFailureDoesNotOverwriteForeignFile();
     void blackFrameUsesLockedStrideAndDoesNotMutateBorrowedBuffers();
+    void oversizedVideoBufferIsRejectedBeforeCopy();
     void invalidAudioAndDimensionChangeAreRejectedWithoutPush();
     void injectedDeadlineAndCancellationAbortPromptly();
     void injectedRemuxBusErrorIsSpecificAndReleasesPipeline();
@@ -968,7 +973,7 @@ void GstRecordingPipelineTest::blackFrameUsesLockedStrideAndDoesNotMutateBorrowe
         }
     };
     GstRecordingPipeline pipeline(hooks);
-    GstSample *first = makeVideoSample(640, 360, 5 * GST_SECOND, stride);
+    GstSample *first = makeVideoSample(640, 360, 5 * GST_SECOND, stride, 128);
     QString error;
     QVERIFY2(pipeline.start(configFor(files.reservation), first, &error), qPrintable(error));
     QCOMPARE(GST_BUFFER_PTS(gst_sample_get_buffer(first)), 5 * GST_SECOND);
@@ -986,6 +991,28 @@ void GstRecordingPipelineTest::blackFrameUsesLockedStrideAndDoesNotMutateBorrowe
     QVERIFY(GST_BUFFER_FLAG_IS_SET(gst_sample_get_buffer(borrowed), GST_BUFFER_FLAG_DISCONT));
     gst_sample_unref(borrowed);
     pipeline.abort();
+}
+
+void GstRecordingPipelineTest::oversizedVideoBufferIsRejectedBeforeCopy()
+{
+    ReservedFiles files;
+    int pushed = 0;
+    GstRecordingPipelineHooks hooks;
+    hooks.encoderBuildAllowed = [](const QString &name, QString *) {
+        return name == QStringLiteral("openh264enc");
+    };
+    hooks.bufferPushed = [&](const QString &, GstBuffer *) { ++pushed; };
+    GstRecordingPipeline pipeline(hooks);
+    GstSample *oversized = makeVideoSample(
+        640, 360, 0, 640 * 4,
+        RecordingVideoMaximumBufferTailPaddingBytes + 1);
+    QString error;
+
+    QVERIFY(!pipeline.start(configFor(files.reservation), oversized, &error));
+    QCOMPARE(pushed, 0);
+    QVERIFY(error.contains(QStringLiteral("resource envelope"),
+                           Qt::CaseInsensitive));
+    gst_sample_unref(oversized);
 }
 
 void GstRecordingPipelineTest::invalidAudioAndDimensionChangeAreRejectedWithoutPush()

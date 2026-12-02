@@ -240,23 +240,20 @@ private slots:
 
     void rationalCadenceLandsOnExactSecondBoundaries_data() {
         QTest::addColumn<int>("fps");
-        QTest::addColumn<int>("expectedSize");
 
-        QTest::newRow("30fps") << 30 << 31;
-        QTest::newRow("60fps") << 60 << 61;
+        QTest::newRow("30fps") << 30;
+        QTest::newRow("60fps") << 60;
     }
 
     void rationalCadenceLandsOnExactSecondBoundaries() {
         QFETCH(int, fps);
-        QFETCH(int, expectedSize);
         RecordingTimeline timeline;
         QVERIFY(timeline.start(0, description(1920, 1080, fps, 1), 0, 30));
         QCOMPARE(valueOrFail(timeline.normalizeVideo(0, 0)), qint64(0));
 
         const QVector<qint64> frames = timeline.blackFramePts(2 * kSecond);
 
-        QCOMPARE(frames.size(), expectedSize);
-        QCOMPARE(frames.constLast(), 2 * kSecond);
+        QCOMPARE(frames, QVector<qint64>{2 * kSecond});
         verifyStrictlyIncreasingAtMost(frames, 2 * kSecond);
     }
 
@@ -267,8 +264,7 @@ private slots:
 
         const QVector<qint64> frames = timeline.blackFramePts(2'001'000'000);
 
-        QCOMPARE(frames.size(), 25);
-        QCOMPARE(frames.at(24), qint64(2'001'000'000));
+        QCOMPARE(frames, QVector<qint64>{2'001'000'000});
         verifyStrictlyIncreasingAtMost(frames, 2'001'000'000);
     }
 
@@ -341,7 +337,7 @@ private slots:
         verifyStrictlyIncreasingAtMost(actual, poll);
     }
 
-    void longPollIsBoundedAndRepeatedSamePollContinuesCatchUp() {
+    void longPollCollapsesMissedIntervals() {
         RecordingTimeline timeline;
         QVERIFY(timeline.start(0, description(1920, 1080, 60, 1), 0, 30));
         QCOMPARE(valueOrFail(timeline.normalizeVideo(0, 0)), qint64(0));
@@ -350,14 +346,12 @@ private slots:
         const QVector<qint64> first = timeline.blackFramePts(target);
         const QVector<qint64> second = timeline.blackFramePts(target);
 
-        QCOMPARE(first.size(), 120);
-        QCOMPARE(second.size(), 120);
+        QCOMPARE(first, QVector<qint64>{target});
+        QVERIFY(second.isEmpty());
         verifyStrictlyIncreasingAtMost(first, target);
-        verifyStrictlyIncreasingAtMost(second, target);
-        QVERIFY(second.constFirst() > first.constLast());
     }
 
-    void rationalPhaseContinuesAcrossBoundedBatches() {
+    void fractionalLongPollCollapsesMissedIntervals() {
         RecordingTimeline timeline;
         QVERIFY(timeline.start(0, description(1920, 1080, 24'000, 1'001), 0, 30));
         QCOMPARE(valueOrFail(timeline.normalizeVideo(0, 0)), qint64(0));
@@ -366,12 +360,9 @@ private slots:
         const QVector<qint64> first = timeline.blackFramePts(target);
         const QVector<qint64> second = timeline.blackFramePts(target);
 
-        QCOMPARE(first.size(), 120);
-        QVERIFY(!second.isEmpty());
-        QCOMPARE(second.constFirst(), qint64(6'005'000'000));
-        QVERIFY(second.constFirst() > first.constLast());
+        QCOMPARE(first, QVector<qint64>{target});
+        QVERIFY(second.isEmpty());
         verifyStrictlyIncreasingAtMost(first, target);
-        verifyStrictlyIncreasingAtMost(second, target);
     }
 
     void realSampleResetsRationalCadencePhase() {
