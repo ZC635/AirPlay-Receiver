@@ -960,12 +960,12 @@ private slots:
         GstSample *second = makeVideoSample(640, 360, 100'000'000);
         QVERIFY(controller.tryEnqueueVideoSample(second));
         gst_sample_unref(second);
-        environment.monotonicNow.store(2 * GST_SECOND, std::memory_order_release);
+        // Release the worker when the first black frame is due from the tap arrival.
+        environment.monotonicNow.store(1'100'000'000, std::memory_order_release);
         environment.releasePipelineStart.store(true, std::memory_order_release);
 
         QTRY_COMPARE(environment.pushedVideoPts(), QVector<qint64>{100'000'000});
-        QTRY_VERIFY(!environment.pushedBlackPts().isEmpty());
-        QCOMPARE(environment.pushedBlackPts().constFirst(), qint64(1'100'000'000));
+        QTRY_COMPARE(environment.pushedBlackPts(), QVector<qint64>{1'100'000'000});
         controller.discard();
     }
 

@@ -8,6 +8,7 @@
 #include <QFileInfo>
 #include <QFile>
 #include <QElapsedTimer>
+#include <QSemaphore>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QUrl>
@@ -299,13 +300,64 @@ GstRecordingPipelineConfig config(const RecordingFileReservation &reservation,
     return result;
 }
 
-GstRecordingPipeline realOpenH264Pipeline()
+struct AppSrcProgress {
+    static constexpr int ReadTimeoutMs = 5'000;
+    QSemaphore videoRead;
+    QSemaphore audioRead;
+
+    void observe(const QString &track, GstElement *source)
+    {
+        GstPad *pad = gst_element_get_static_pad(source, "src");
+        QSemaphore *progress = track == QStringLiteral("video") ? &videoRead : &audioRead;
+        gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER,
+            [](GstPad *, GstPadProbeInfo *, gpointer data) {
+                static_cast<QSemaphore *>(data)->release();
+                return GST_PAD_PROBE_OK;
+            }, progress, nullptr);
+        gst_object_unref(pad);
+    }
+};
+
+GstRecordingPipelineHooks openH264PipelineHooks(AppSrcProgress *progress)
 {
     GstRecordingPipelineHooks hooks;
     hooks.encoderBuildAllowed = [](const QString &name, QString *) {
         return name == QStringLiteral("openh264enc");
     };
-    return GstRecordingPipeline(hooks);
+    if (progress) {
+        hooks.appSrcConfigured = [progress](const QString &track, GstElement *source) {
+            progress->observe(track, source);
+        };
+    }
+    return hooks;
+}
+
+GstRecordingPipeline realOpenH264Pipeline(AppSrcProgress *progress = nullptr)
+{
+    return GstRecordingPipeline(openH264PipelineHooks(progress));
+}
+
+RecordingPipelineSession observedRecordingPipeline(AppSrcProgress &progress)
+{
+    auto pipeline = std::make_shared<GstRecordingPipeline>(openH264PipelineHooks(&progress));
+    RecordingPipelineSession session;
+    session.start = [pipeline](const GstRecordingPipelineConfig &config, GstSample *sample, QString *error) {
+        return pipeline->start(config, sample, error);
+    };
+    session.pushVideo = [pipeline](GstSample *sample, qint64 pts, QString *error) {
+        return pipeline->pushVideo(sample, pts, error);
+    };
+    session.pushAudio = [pipeline](GstSample *sample, qint64 pts, QString *error) {
+        return pipeline->pushAudio(sample, pts, error);
+    };
+    session.pushBlackFrame = [pipeline](qint64 pts, QString *error) {
+        return pipeline->pushBlackFrame(pts, error);
+    };
+    session.finalize = [pipeline](int deadline, const std::atomic_bool &cancelled) {
+        return pipeline->finalize(deadline, cancelled);
+    };
+    session.abort = [pipeline] { pipeline->abort(); };
+    return session;
 }
 
 struct DecodeTargets { GstElement *video = nullptr; GstElement *audio = nullptr; };
@@ -715,7 +767,12 @@ private slots:
             QVERIFY(QDir().mkpath(outputPath));
             QVERIFY(outputPath.size() > 260);
         }
-        RecordingController controller(30, openH264Hooks());
+        AppSrcProgress progress;
+        std::atomic<qint64> tapTime{0};
+        auto hooks = openH264Hooks();
+        hooks.createPipeline = [&progress] { return observedRecordingPipeline(progress); };
+        hooks.monotonicNanoseconds = [&tapTime] { return tapTime.load(); };
+        RecordingController controller(30, hooks);
         GstSample *probe = videoSample(960, 540, 30, 0);
         QVERIFY(!controller.tryEnqueueVideoSample(probe));
         gst_sample_unref(probe);
@@ -724,13 +781,13 @@ private slots:
         QVERIFY2(start.accepted, qPrintable(start.error));
         QSignalSpy finished(&controller, &RecordingController::finished);
         QSignalSpy failed(&controller, &RecordingController::failed);
-        QVector<GstSample *> frames;
-        frames.reserve(90);
         for (int frame = 0; frame < 90; ++frame) {
-            frames.append(busyVideoSample(
-                960, 540, 30, frame * GST_SECOND / 30, 0x540000u + quint32(frame), 24));
+            const GstClockTime pts = frame * GST_SECOND / 30;
+            tapTime.store(static_cast<qint64>(pts));
+            enqueueVideo(controller, busyVideoSample(960, 540, 30, pts, 0x540000u + quint32(frame), 24));
+            QVERIFY2(progress.videoRead.tryAcquire(1, AppSrcProgress::ReadTimeoutMs),
+                     "video appsrc did not read the frame");
         }
-        for (GstSample *frame : frames) enqueueVideo(controller, frame);
         const RecordingResult result = finish(controller, &finished, &failed);
         QVERIFY(QFileInfo::exists(result.finalPath));
         QString inspectionPath = result.finalPath;
@@ -768,22 +825,26 @@ private slots:
     {
         Files files;
         QVERIFY(!files.reservation.finalPath.isEmpty());
-        GstRecordingPipeline pipeline = realOpenH264Pipeline();
+        AppSrcProgress progress;
+        GstRecordingPipeline pipeline = realOpenH264Pipeline(&progress);
         QString error;
         GstSample *first = busyVideoSample(1280, 720, 60, 10 * GST_SECOND, 0x720000u, 48);
         QVERIFY2(pipeline.start(config(files.reservation, 1280, 720, 60), first, &error), qPrintable(error));
         gst_sample_unref(first);
+        QVERIFY(progress.videoRead.tryAcquire(1, AppSrcProgress::ReadTimeoutMs));
         for (int frame = 1; frame < 180; ++frame) {
             GstSample *sample = busyVideoSample(
                 1280, 720, 60, 10 * GST_SECOND + frame * GST_SECOND / 60,
                 0x720000u + quint32(frame), 48);
             QVERIFY2(pipeline.pushVideo(sample, frame * GST_SECOND / 60, &error), qPrintable(error));
             gst_sample_unref(sample);
+            QVERIFY(progress.videoRead.tryAcquire(1, AppSrcProgress::ReadTimeoutMs));
         }
         for (int frame = 0; frame < 225; ++frame) {
             GstSample *sample = audioSample(10 * GST_SECOND + 750 * GST_MSECOND + frame * 10 * GST_MSECOND);
             QVERIFY2(pipeline.pushAudio(sample, 750 * GST_MSECOND + frame * 10 * GST_MSECOND, &error), qPrintable(error));
             gst_sample_unref(sample);
+            QVERIFY(progress.audioRead.tryAcquire(1, AppSrcProgress::ReadTimeoutMs));
         }
         std::atomic_bool cancelled{false};
         const auto finalized = pipeline.finalize(60'000, cancelled);
@@ -821,18 +882,23 @@ private slots:
     void blackPauseRecoveryRetainsSourceGap()
     {
         Files files;
-        GstRecordingPipeline pipeline = realOpenH264Pipeline();
+        AppSrcProgress progress;
+        GstRecordingPipeline pipeline = realOpenH264Pipeline(&progress);
         QString error;
         GstSample *first = videoSample(320, 180, 30, 0);
         QVERIFY2(pipeline.start(config(files.reservation, 320, 180, 30), first, &error), qPrintable(error));
         gst_sample_unref(first);
+        QVERIFY(progress.videoRead.tryAcquire(1, AppSrcProgress::ReadTimeoutMs));
         for (int frame = 1; frame <= 15; ++frame) {
             GstSample *sample = videoSample(320, 180, 30, frame * GST_SECOND / 30);
             QVERIFY(pipeline.pushVideo(sample, frame * GST_SECOND / 30, &error));
             gst_sample_unref(sample);
+            QVERIFY(progress.videoRead.tryAcquire(1, AppSrcProgress::ReadTimeoutMs));
         }
-        for (int frame = 16; frame < 54; ++frame)
+        for (int frame = 16; frame < 54; ++frame) {
             QVERIFY(pipeline.pushBlackFrame(frame * GST_SECOND / 30, &error));
+            QVERIFY(progress.videoRead.tryAcquire(1, AppSrcProgress::ReadTimeoutMs));
+        }
         for (int frame = 54; frame < 90; ++frame) {
             QByteArray bright(320 * 180 * 4, char(0));
             for (int index = 0; index < bright.size(); index += 4) {
@@ -842,6 +908,7 @@ private slots:
             GstSample *sample = videoSample(320, 180, 30, frame * GST_SECOND / 30, bright);
             QVERIFY(pipeline.pushVideo(sample, frame * GST_SECOND / 30, &error));
             gst_sample_unref(sample);
+            QVERIFY(progress.videoRead.tryAcquire(1, AppSrcProgress::ReadTimeoutMs));
         }
         std::atomic_bool cancelled{false};
         const auto finalized = pipeline.finalize(60'000, cancelled);
