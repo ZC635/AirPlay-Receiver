@@ -64,12 +64,16 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $testRoot = Join-Path $env:LOCALAPPDATA 'AirPlayCi'
+          # The native PowerShell fixtures need visible parent directories.
+          $testRoot = Join-Path $env:USERPROFILE 'AirPlayCi'
           $volume = [System.IO.DriveInfo]::new([System.IO.Path]::GetPathRoot($testRoot))
           if ($volume.DriveFormat -ne 'NTFS') {
             throw "Windows native tests require an NTFS volume, found $($volume.DriveFormat)"
           }
           New-Item -ItemType Directory -Force -Path $testRoot | Out-Null
+          for ($path = $testRoot; $path; $path = [System.IO.Path]::GetDirectoryName($path)) {
+            Get-Item -LiteralPath $path | Out-Null
+          }
           Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Value "AIRPLAY_CI_TEST_ROOT=$($testRoot.Replace('\', '/'))"
 
       - name: Configure Qt6 and GStreamer build
