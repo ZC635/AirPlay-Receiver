@@ -50,6 +50,7 @@ struct GstRecordingPipelineHooks {
     std::function<QString(const QString &)> encoderFactoryAlias;
     std::function<void(const QString &)> encoderAttempted;
     std::function<void(const QString &)> elementCreated;
+    std::function<void(const QString &, GstElement *)> appSrcConfigured;
     std::function<void(const QString &, const QString &, const QString &)> configurationObserved;
     std::function<void(const QString &, GstBuffer *)> bufferPushed;
     std::function<GstMessage *(GstBus *, GstClockTime)> busTimedPop;
