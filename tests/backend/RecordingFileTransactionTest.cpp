@@ -71,6 +71,54 @@ RecordingFileReservation publicationFixture(const QTemporaryDir &source,
             paths.last(), QDir(output).filePath(QStringLiteral("AirPlay Recording.mp4")), {}};
 }
 
+struct DaclSnapshot {
+    QByteArray bytes;
+    bool protectedDacl = false;
+    bool inheritedReader = false;
+};
+
+DaclSnapshot readDacl(const QString &path, PSID reader) {
+    auto native = FileSystemPath::forIo(path).toStdWString();
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    PACL dacl = nullptr;
+    if (GetNamedSecurityInfoW(native.data(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                             nullptr, nullptr, &dacl, nullptr, &descriptor) != ERROR_SUCCESS) {
+        return {};
+    }
+    const auto freeDescriptor = qScopeGuard([&] { LocalFree(descriptor); });
+    ACL_SIZE_INFORMATION size{};
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    DWORD revision = 0;
+    if (!dacl || !GetAclInformation(dacl, &size, sizeof(size), AclSizeInformation) ||
+        !GetSecurityDescriptorControl(descriptor, &control, &revision)) {
+        return {};
+    }
+    bool inheritedReader = false;
+    for (DWORD index = 0; index < size.AceCount; ++index) {
+        void *entry = nullptr;
+        if (!GetAce(dacl, index, &entry)) return {};
+        auto *ace = static_cast<ACCESS_ALLOWED_ACE *>(entry);
+        if (ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE &&
+            (ace->Header.AceFlags & INHERITED_ACE) && (ace->Mask & FILE_READ_DATA) &&
+            EqualSid(reader, &ace->SidStart)) {
+            inheritedReader = true;
+        }
+    }
+    return {QByteArray(reinterpret_cast<const char *>(dacl), size.AclBytesInUse),
+            (control & SE_DACL_PROTECTED) != 0, inheritedReader};
+}
+
+quint64 recordingFileIndex(const QString &path) {
+    const auto native = FileSystemPath::forIo(path).toStdWString();
+    const HANDLE file = CreateFileW(native.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+                                   nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return 0;
+    const auto closeFile = qScopeGuard([&] { CloseHandle(file); });
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(file, &info)) return 0;
+    return (quint64(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
+}
+
 class DirectoryAccessDeny {
 public:
     DirectoryAccessDeny(const QString &path, DWORD permissions, DWORD inheritance)
@@ -724,6 +772,91 @@ private slots:
         RecordingFileTransaction::discard(reservation);
         QCOMPARE(readBytes(reservation.finalPath), QByteArray("final mp4"));
     }
+
+#ifdef Q_OS_WIN
+    void sameVolumeCommitInheritsOutputPermissions_data() {
+        QTest::addColumn<bool>("collide");
+        QTest::newRow("publish") << false;
+        QTest::newRow("rollback-and-retry") << true;
+    }
+
+    void sameVolumeCommitInheritsOutputPermissions() {
+        QFETCH(bool, collide);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        auto nativeDirectory = FileSystemPath::forIo(directory.path()).toStdWString();
+        alignas(DWORD) BYTE reader[SECURITY_MAX_SID_SIZE]{};
+        DWORD readerSize = sizeof(reader);
+        QVERIFY(CreateWellKnownSid(WinLocalServiceSid, nullptr, reader, &readerSize));
+
+        PSECURITY_DESCRIPTOR descriptor = nullptr;
+        PACL directoryDacl = nullptr;
+        QCOMPARE(GetNamedSecurityInfoW(nativeDirectory.data(), SE_FILE_OBJECT,
+                                       DACL_SECURITY_INFORMATION, nullptr, nullptr,
+                                       &directoryDacl, nullptr, &descriptor), DWORD(ERROR_SUCCESS));
+        const auto freeDescriptor = qScopeGuard([&] { LocalFree(descriptor); });
+        EXPLICIT_ACCESSW inheritedRead{};
+        inheritedRead.grfAccessPermissions = FILE_GENERIC_READ;
+        inheritedRead.grfAccessMode = GRANT_ACCESS;
+        inheritedRead.grfInheritance = OBJECT_INHERIT_ACE | INHERIT_ONLY_ACE;
+        inheritedRead.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        inheritedRead.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+        inheritedRead.Trustee.ptstrName = reinterpret_cast<LPWSTR>(reader);
+        PACL sharedDacl = nullptr;
+        QCOMPARE(SetEntriesInAclW(1, &inheritedRead, directoryDacl, &sharedDacl),
+                 DWORD(ERROR_SUCCESS));
+        const auto freeSharedDacl = qScopeGuard([&] { LocalFree(sharedDacl); });
+        QCOMPARE(SetNamedSecurityInfoW(nativeDirectory.data(), SE_FILE_OBJECT,
+                                      DACL_SECURITY_INFORMATION, nullptr, nullptr,
+                                      sharedDacl, nullptr), DWORD(ERROR_SUCCESS));
+
+        const QString ordinary = directory.filePath(QStringLiteral("ordinary.mp4"));
+        writeBytes(ordinary, "ordinary output");
+        const DaclSnapshot expected = readDacl(ordinary, reader);
+        QVERIFY(expected.inheritedReader);
+        QVERIFY(!expected.protectedDacl);
+
+        const RecordingFileReservation reservation = reserveOrFail(directory.path());
+        QVERIFY(!reservation.finalPath.isEmpty());
+        const auto discard = qScopeGuard([&] { RecordingFileTransaction::discard(reservation); });
+        writeBytes(reservation.temporaryMp4Path, "complete recording");
+        const DaclSnapshot source = readDacl(reservation.temporaryMp4Path, reader);
+        QVERIFY(!source.bytes.isEmpty());
+        QVERIFY(!source.inheritedReader);
+        const quint64 sourceIndex = recordingFileIndex(reservation.temporaryMp4Path);
+        QVERIFY(sourceIndex != 0);
+
+        if (collide) {
+            const QString error = RecordingFileTransaction::commitWithFileMover(reservation, [&] {
+                writeBytes(reservation.finalPath, "other recording");
+                return DWORD{ERROR_SUCCESS};
+            });
+            QVERIFY2(error.contains(reservation.finalPath), qPrintable(error));
+            QCOMPARE(readBytes(reservation.finalPath), QByteArray("other recording"));
+            QCOMPARE(readBytes(reservation.temporaryMp4Path), QByteArray("complete recording"));
+            QCOMPARE(recordingFileIndex(reservation.temporaryMp4Path), sourceIndex);
+            const DaclSnapshot restored = readDacl(reservation.temporaryMp4Path, reader);
+            QCOMPARE(restored.bytes, source.bytes);
+            QCOMPARE(restored.protectedDacl, source.protectedDacl);
+            const DWORD attributes = GetFileAttributesW(
+                FileSystemPath::forIo(reservation.temporaryMp4Path).toStdWString().c_str());
+            QVERIFY(attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_HIDDEN));
+            QVERIFY(QFile::remove(reservation.finalPath));
+        }
+
+        const QString error = RecordingFileTransaction::commit(reservation);
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        QCOMPARE(readBytes(reservation.finalPath), QByteArray("complete recording"));
+        QCOMPARE(recordingFileIndex(reservation.finalPath), sourceIndex);
+        const DaclSnapshot published = readDacl(reservation.finalPath, reader);
+        QVERIFY(published.inheritedReader);
+        QCOMPARE(published.bytes, expected.bytes);
+        QCOMPARE(published.protectedDacl, expected.protectedDacl);
+        QVERIFY(!QFileInfo::exists(reservation.temporaryMp4Path));
+        QCOMPARE(QDir(directory.path()).entryList(QDir::Files | QDir::Hidden),
+                 QStringList({QFileInfo(reservation.finalPath).fileName(), QFileInfo(ordinary).fileName()}));
+    }
+#endif
 
     void externalFinalCollisionPreservesBothFilesAndDiscardDoesNotDeleteExternalFinal() {
         QTemporaryDir directory;

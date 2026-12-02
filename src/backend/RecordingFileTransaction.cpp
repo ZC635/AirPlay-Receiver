@@ -400,11 +400,164 @@ DWORD renameOwnedRecording(HANDLE recording, const std::wstring &finalPath) {
     return ERROR_SUCCESS;
 }
 
+QString publicationStagePath(const QString &temporaryPath, const QString &finalPath) {
+    // The output transaction lock protects this name from stale-part cleanup.
+    return QDir(QFileInfo(finalPath).absolutePath()).filePath(QFileInfo(temporaryPath).fileName());
+}
+
+class RecordingDacl {
+public:
+    RecordingDacl() = default;
+    Q_DISABLE_COPY_MOVE(RecordingDacl)
+    ~RecordingDacl() { if (m_descriptor) LocalFree(m_descriptor); }
+
+    DWORD read(HANDLE file) {
+        const DWORD error = GetSecurityInfo(file, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                                            nullptr, nullptr, &m_acl, nullptr, &m_descriptor);
+        if (error != ERROR_SUCCESS) return error;
+        if (!m_acl) return ERROR_INVALID_ACL;
+        DWORD revision = 0;
+        if (!GetSecurityDescriptorControl(m_descriptor, &m_control, &revision)) {
+            return GetLastError();
+        }
+        return ERROR_SUCCESS;
+    }
+
+    DWORD apply(HANDLE file, bool protect = false) const {
+        const SECURITY_INFORMATION inheritance = (protect || (m_control & SE_DACL_PROTECTED))
+            ? PROTECTED_DACL_SECURITY_INFORMATION : UNPROTECTED_DACL_SECURITY_INFORMATION;
+        return SetSecurityInfo(file, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | inheritance,
+                               nullptr, nullptr, m_acl, nullptr);
+    }
+
+private:
+    PACL m_acl = nullptr;
+    PSECURITY_DESCRIPTOR m_descriptor = nullptr;
+    SECURITY_DESCRIPTOR_CONTROL m_control = 0;
+};
+
+DWORD readDestinationDacl(const QString &stagePath, RecordingDacl *destinationDacl) {
+    const QString templatePath = QDir(QFileInfo(stagePath).absolutePath()).filePath(
+        QStringLiteral(".airplay-recording-acl-%1.tmp").arg(QUuid::createUuid().toString(QUuid::Id128)));
+    const std::wstring nativeTemplate = FileSystemPath::forIo(templatePath).toStdWString();
+    const HANDLE file = CreateFileW(nativeTemplate.c_str(), READ_CONTROL | DELETE, 0, nullptr,
+                                   CREATE_NEW, FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_DELETE_ON_CLOSE,
+                                   nullptr);
+    if (file == INVALID_HANDLE_VALUE) return GetLastError();
+    const auto closeFile = qScopeGuard([&] { CloseHandle(file); });
+    return destinationDacl->read(file);
+}
+
+DWORD setRecordingAttributes(HANDLE recording, DWORD attributes) {
+    FILE_BASIC_INFO info{};
+    info.FileAttributes = attributes ? attributes : FILE_ATTRIBUTE_NORMAL;
+    if (!SetFileInformationByHandle(recording, FileBasicInfo, &info, sizeof(info))) {
+        return GetLastError();
+    }
+    return ERROR_SUCCESS;
+}
+
+QString publishOnSameVolume(const std::wstring &nativeTemporary, const QString &stagePath,
+                            const QString &finalPath, const std::wstring &nativeFinal,
+                            bool *differentVolume) {
+    const auto commitError = [&](const QString &operation, DWORD error) {
+        return QStringLiteral("Could not commit recording to \"%1\": %2 (Windows error %3)")
+            .arg(finalPath, operation).arg(error);
+    };
+    const HANDLE source = CreateFileW(nativeTemporary.c_str(),
+                                     DELETE | READ_CONTROL | WRITE_DAC |
+                                         FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+                                     0, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (source == INVALID_HANDLE_VALUE) {
+        return commitError(QStringLiteral("open the completed private recording"), GetLastError());
+    }
+    const auto closeSource = qScopeGuard([&] { CloseHandle(source); });
+    FILE_ATTRIBUTE_TAG_INFO sourceInfo{};
+    if (!GetFileInformationByHandleEx(source, FileAttributeTagInfo, &sourceInfo, sizeof(sourceInfo))) {
+        return commitError(QStringLiteral("inspect the completed private recording"), GetLastError());
+    }
+    if (sourceInfo.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) {
+        return commitError(QStringLiteral("the completed private recording is not a regular file"),
+                           ERROR_FILE_INVALID);
+    }
+    RecordingDacl privateDacl;
+    if (const DWORD error = privateDacl.read(source); error != ERROR_SUCCESS) {
+        return commitError(QStringLiteral("read the private recording permissions"), error);
+    }
+
+    const DWORD stageError = renameOwnedRecording(source, FileSystemPath::forIo(stagePath).toStdWString());
+    if (stageError == ERROR_NOT_SAME_DEVICE) {
+        *differentVolume = true;
+        return {};
+    }
+    if (stageError != ERROR_SUCCESS) {
+        return commitError(QStringLiteral("move to publication stage \"%1\"").arg(stagePath),
+                           stageError);
+    }
+
+    // Change access only after moving out of private staging, while retaining the file.
+    // Restore private access before moving the object back on any publication failure.
+    bool destinationDaclAttempted = false;
+    bool attributesChanged = false;
+    const auto rollback = [&](QString error) {
+        if (attributesChanged) {
+            const DWORD attributeError = setRecordingAttributes(source, sourceInfo.FileAttributes);
+            if (attributeError != ERROR_SUCCESS) {
+                error += QStringLiteral("; could not restore private recording attributes (Windows error %1)")
+                    .arg(attributeError);
+            }
+        }
+        if (destinationDaclAttempted) {
+            // Windows recalculates an unprotected DACL against the current parent.
+            // Seal access here, then restore inheritance under the private parent.
+            const DWORD aclError = privateDacl.apply(source, true);
+            if (aclError != ERROR_SUCCESS) {
+                return error + QStringLiteral("; could not restore private permissions on stage \"%1\" (Windows error %2)")
+                    .arg(stagePath).arg(aclError);
+            }
+        }
+        const DWORD moveError = renameOwnedRecording(source, nativeTemporary);
+        if (moveError != ERROR_SUCCESS) {
+            error += QStringLiteral("; could not move stage \"%1\" back to private staging (Windows error %2)")
+                .arg(stagePath).arg(moveError);
+            return error;
+        }
+        if (destinationDaclAttempted) {
+            const DWORD aclError = privateDacl.apply(source);
+            if (aclError != ERROR_SUCCESS) {
+                error += QStringLiteral("; could not restore private recording inheritance (Windows error %1)")
+                    .arg(aclError);
+            }
+        }
+        return error;
+    };
+
+    RecordingDacl destinationDacl;
+    if (const DWORD error = readDestinationDacl(stagePath, &destinationDacl); error != ERROR_SUCCESS) {
+        return rollback(commitError(QStringLiteral("read inherited output permissions"), error));
+    }
+    destinationDaclAttempted = true;
+    if (const DWORD error = destinationDacl.apply(source); error != ERROR_SUCCESS) {
+        return rollback(commitError(QStringLiteral("apply inherited output permissions"), error));
+    }
+
+    if (sourceInfo.FileAttributes & FILE_ATTRIBUTE_HIDDEN) {
+        const DWORD error = setRecordingAttributes(source, sourceInfo.FileAttributes & ~FILE_ATTRIBUTE_HIDDEN);
+        if (error != ERROR_SUCCESS) {
+            return rollback(commitError(QStringLiteral("make the recording visible"), error));
+        }
+        attributesChanged = true;
+    }
+    const DWORD renameError = renameOwnedRecording(source, nativeFinal);
+    if (renameError != ERROR_SUCCESS) {
+        return rollback(commitError(QStringLiteral("publish the completed recording"), renameError));
+    }
+    return {};
+}
+
 QString publishAcrossVolumes(const QString &temporaryPath, const std::wstring &nativeTemporary,
                              const QString &finalPath, const std::wstring &nativeFinal) {
-    // The output transaction lock also protects this name from stale-part cleanup.
-    const QString stagePath = QDir(QFileInfo(finalPath).absolutePath())
-                                  .filePath(QFileInfo(temporaryPath).fileName());
+    const QString stagePath = publicationStagePath(temporaryPath, finalPath);
     const std::wstring nativeStage = FileSystemPath::forIo(stagePath).toStdWString();
     const HANDLE stage = CreateFileW(nativeStage.c_str(), GENERIC_WRITE | DELETE, 0, nullptr,
                                     CREATE_NEW, FILE_ATTRIBUTE_HIDDEN, nullptr);
@@ -443,13 +596,11 @@ QString publishAcrossVolumes(const QString &temporaryPath, const std::wstring &n
             .arg(copyError);
     }
 
-    FILE_BASIC_INFO visibleAttributes{};
-    visibleAttributes.FileAttributes = FILE_ATTRIBUTE_ARCHIVE;
-    if (!SetFileInformationByHandle(stage, FileBasicInfo, &visibleAttributes,
-                                    sizeof(visibleAttributes)) || !FlushFileBuffers(stage)) {
+    const DWORD attributeError = setRecordingAttributes(stage, FILE_ATTRIBUTE_ARCHIVE);
+    if (attributeError != ERROR_SUCCESS || !FlushFileBuffers(stage)) {
         return QStringLiteral("Could not flush completed recording publication stage \"%1\" (Windows error %2)")
             .arg(stagePath)
-            .arg(GetLastError());
+            .arg(attributeError != ERROR_SUCCESS ? attributeError : GetLastError());
     }
 
     const DWORD renameError = renameOwnedRecording(stage, nativeFinal);
@@ -479,20 +630,17 @@ QString publishTemporaryFile(const QString &temporaryPath, const QString &finalP
         return QStringLiteral("Could not commit recording to unsupported path \"%1\"")
             .arg(finalPath);
     }
-    // Omitting MOVEFILE_REPLACE_EXISTING makes same-volume publication an
-    // atomic no-replace operation, even if the destination appears after the
-    // earlier availability check.
-    const DWORD moveError = move ? move() : [&] {
-        if (MoveFileExW(nativeTemporary.c_str(), nativeFinal.c_str(), MOVEFILE_WRITE_THROUGH)) {
-            return DWORD{ERROR_SUCCESS};
-        }
-        return GetLastError();
-    }();
-    if (moveError == ERROR_SUCCESS) return {};
-    if (moveError != ERROR_NOT_SAME_DEVICE) {
+    const DWORD moveError = move ? move() : ERROR_SUCCESS;
+    if (moveError != ERROR_SUCCESS && moveError != ERROR_NOT_SAME_DEVICE) {
         return QStringLiteral("Could not commit recording to \"%1\" (Windows error %2)")
             .arg(finalPath)
             .arg(moveError);
+    }
+    bool differentVolume = moveError == ERROR_NOT_SAME_DEVICE;
+    if (!differentVolume) {
+        const QString error = publishOnSameVolume(nativeTemporary,
+            publicationStagePath(temporaryPath, finalPath), finalPath, nativeFinal, &differentVolume);
+        if (!differentVolume) return error;
     }
     return publishAcrossVolumes(temporaryPath, nativeTemporary, finalPath, nativeFinal);
 #else
@@ -785,45 +933,9 @@ QString RecordingFileTransaction::commitWithFileMover(const RecordingFileReserva
         if (audioWasClaimed) claimedAudioRegistry().remove(audioKey);
     }
 
-#ifdef Q_OS_WIN
-    const std::wstring nativeTemporaryPath =
-        FileSystemPath::forIo(reservation.temporaryMp4Path).toStdWString();
-    const DWORD originalAttributes = GetFileAttributesW(nativeTemporaryPath.c_str());
-    if (originalAttributes == INVALID_FILE_ATTRIBUTES) {
-        return QStringLiteral("Could not read temporary MP4 attributes before commit: \"%1\" (Windows error %2)")
-            .arg(reservation.temporaryMp4Path)
-            .arg(GetLastError());
-    }
-    const bool wasHidden = (originalAttributes & FILE_ATTRIBUTE_HIDDEN) != 0;
-    if (wasHidden) {
-        DWORD visibleAttributes = originalAttributes & ~FILE_ATTRIBUTE_HIDDEN;
-        if (visibleAttributes == 0) visibleAttributes = FILE_ATTRIBUTE_NORMAL;
-        if (!SetFileAttributesW(nativeTemporaryPath.c_str(), visibleAttributes)) {
-            return QStringLiteral("Could not make temporary MP4 visible before commit: \"%1\" (Windows error %2)")
-                .arg(reservation.temporaryMp4Path)
-                .arg(GetLastError());
-        }
-    }
-#endif
-
     const QString publicationError =
         publishTemporaryFile(reservation.temporaryMp4Path, reservation.finalPath, move);
-    if (!publicationError.isEmpty()) {
-        QString error = publicationError;
-#ifdef Q_OS_WIN
-        if (wasHidden) {
-            const DWORD currentAttributes = GetFileAttributesW(nativeTemporaryPath.c_str());
-            if (currentAttributes == INVALID_FILE_ATTRIBUTES ||
-                !SetFileAttributesW(nativeTemporaryPath.c_str(),
-                                    currentAttributes | FILE_ATTRIBUTE_HIDDEN)) {
-                error += QStringLiteral("; failed to restore HIDDEN on temporary MP4 \"%1\" (Windows error %2)")
-                             .arg(reservation.temporaryMp4Path)
-                             .arg(GetLastError());
-            }
-        }
-#endif
-        return error;
-    }
+    if (!publicationError.isEmpty()) return publicationError;
     const QString lockCleanupError = releaseReservationLocksLocked(reservation);
     if (!lockCleanupError.isEmpty()) qWarning().noquote() << lockCleanupError;
     registryGuard.unlock();
