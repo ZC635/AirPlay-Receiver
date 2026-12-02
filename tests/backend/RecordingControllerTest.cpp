@@ -774,6 +774,9 @@ private slots:
         FakeEnvironment environment;
         environment.blockPipelineStart.store(true, std::memory_order_release);
         RecordingController controller(960, 540, 30, environment.hooks());
+        const auto releasePipelineStart = qScopeGuard([&] {
+            environment.releasePipelineStart.store(true, std::memory_order_release);
+        });
         GstSample *observed = makeVideoSample(960, 540, 0);
         observeVideo(controller, observed);
         QVERIFY(controller.start(
