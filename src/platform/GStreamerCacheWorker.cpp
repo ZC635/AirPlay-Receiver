@@ -102,29 +102,46 @@ bool inventory(const QString &package,CacheWorkerResult *result) {
     QStringList discovered;
     bool ok=true;
     const auto pluginDirectory=QDir(package).filePath("gstreamer-plugins");
+    const auto canonicalPluginDirectory=QFileInfo(pluginDirectory).canonicalFilePath();
+    struct Candidate { GstPlugin *plugin; QString source; qsizetype resultIndex; };
+    QList<Candidate> candidates;
     for (GList *cursor=all;cursor;cursor=cursor->next) {
         auto plugin=GST_PLUGIN(cursor->data);
         if (GST_OBJECT_FLAG_IS_SET(plugin,GST_PLUGIN_FLAG_BLACKLISTED)) { result->blacklistFree=false; ok=false; continue; }
         const char *filename=gst_plugin_get_filename(plugin);
         if (!filename) continue; // statically registered Gst core has no deployed DLL
-        const auto source=FileSystemPath::absolute(QString::fromUtf8(filename));
+        const auto reported=QString::fromUtf8(filename);
+        const auto source=FileSystemPath::absolute(reported);
         const auto relative=QDir(package).relativeFilePath(source);
         const auto name=QString::fromUtf8(gst_plugin_get_name(plugin));
-        auto loaded=gst_plugin_load_by_name(name.toUtf8().constData());
-        const bool local=samePath(QFileInfo(source).absolutePath(),pluginDirectory)
-            && !QFileInfo(source).canonicalFilePath().isEmpty()
-            && samePath(QFileInfo(source).canonicalFilePath(),source);
-        const bool loadMatches=loaded && gst_plugin_get_filename(loaded)
-            && samePath(QString::fromUtf8(gst_plugin_get_filename(loaded)),source);
-        if (!local || !loadMatches || discovered.contains(source,Qt::CaseInsensitive)) ok=false;
-        discovered.append(source);
-        result->plugins.append(QJsonObject{{"name",name},{"source",relative},{"loaded",loadMatches},{"local",local}});
-        if (loaded) gst_object_unref(loaded);
+        const bool local=!DependencyDiagnostics::canonicalPackageGStreamerPluginPath(
+            reported,canonicalPluginDirectory).isEmpty();
+        const bool unique=!discovered.contains(source,Qt::CaseInsensitive);
+        if (!local || !unique) ok=false;
+        if (unique) discovered.append(source);
+        const auto resultIndex=result->plugins.size();
+        result->plugins.append(QJsonObject{{"name",name},{"source",relative},
+            {"loaded",bool(gst_plugin_is_loaded(plugin))},{"local",local}});
+        if (local && unique) candidates.append({plugin,source,resultIndex});
     }
-    gst_plugin_list_free(all);
     const auto files=QDir(pluginDirectory).entryInfoList({"*.dll"},QDir::Files|QDir::Hidden|QDir::System);
     if (files.isEmpty()) ok=false;
     for (const auto &file:files) if (!discovered.contains(FileSystemPath::absolute(file.absoluteFilePath()),Qt::CaseInsensitive)) ok=false;
+    // Origin and completeness checks cover the entire in-memory registry before
+    // any registry-selected DLL is loaded. The exact accepted objects are then loaded.
+    if (ok) for (const auto &candidate:candidates) {
+        auto loaded=gst_plugin_load(candidate.plugin);
+        const char *filename=loaded?gst_plugin_get_filename(loaded):nullptr;
+        const auto loadedSource=DependencyDiagnostics::canonicalPackageGStreamerPluginPath(
+            QString::fromUtf8(filename),canonicalPluginDirectory);
+        const bool loadMatches=!loadedSource.isEmpty() && samePath(loadedSource,candidate.source);
+        auto details=result->plugins.at(candidate.resultIndex).toObject();
+        details.insert("loaded",loadMatches);
+        result->plugins.replace(candidate.resultIndex,details);
+        if (!loadMatches) ok=false;
+        if (loaded) gst_object_unref(loaded);
+    }
+    gst_plugin_list_free(all);
     if (!ok) result->reason="Plugin discovery, name loading, source or blacklist validation failed";
     return ok;
 }

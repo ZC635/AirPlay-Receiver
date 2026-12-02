@@ -56,6 +56,9 @@ public:
         const QString &applicationDirectory);
     static bool configurePackageLocalGStreamerEnvironment(
         const QString &packageDirectory, const QString &privateRegistry);
+    // A cached plugin may only be loaded through a direct package DLL path.
+    static QString canonicalPackageGStreamerPluginPath(const QString &pluginPath,
+                                                       const QString &canonicalPluginDirectory);
     static GStreamerPluginReadiness checkPackageGStreamerPluginReadiness(const QString &packageDirectory);
     static GStreamerPluginReadiness checkGStreamerPluginReadiness();
     static GStreamerPluginReadiness checkGStreamerPluginReadiness(

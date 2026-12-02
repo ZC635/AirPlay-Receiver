@@ -60,6 +60,22 @@ jobs:
           qmake6 -query QT_VERSION
           pkg-config --modversion gstreamer-1.0 gstreamer-app-1.0 gstreamer-pbutils-1.0
 
+      - name: Prepare NTFS test directories
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # The native PowerShell fixtures need visible parent directories.
+          $testRoot = Join-Path $env:USERPROFILE 'AirPlayCi'
+          $volume = [System.IO.DriveInfo]::new([System.IO.Path]::GetPathRoot($testRoot))
+          if ($volume.DriveFormat -ne 'NTFS') {
+            throw "Windows native tests require an NTFS volume, found $($volume.DriveFormat)"
+          }
+          New-Item -ItemType Directory -Force -Path $testRoot | Out-Null
+          for ($path = $testRoot; $path; $path = [System.IO.Path]::GetDirectoryName($path)) {
+            Get-Item -LiteralPath $path | Out-Null
+          }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Value "AIRPLAY_CI_TEST_ROOT=$($testRoot.Replace('\', '/'))"
+
       - name: Configure Qt6 and GStreamer build
         run: |
           set -euo pipefail
@@ -67,6 +83,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_PREFIX_PATH="$(cygpath -m "$MINGW_PREFIX")" \
             -DPKG_CONFIG_EXECUTABLE="$(cygpath -m "$MINGW_PREFIX/bin/pkg-config.exe")" \
+            -DAIRPLAY_STARTUP_ACCEPTANCE_RUNTIME_DIRECTORY="$AIRPLAY_CI_TEST_ROOT/tr" \
             -DAIRPLAY_WITH_UXPLAY=ON \
             -DBUILD_TESTING=ON \
             -DNO_MARCH_NATIVE=ON \
@@ -83,11 +100,11 @@ jobs:
           set -euo pipefail
           # Keep native Qt/.NET temporary files and the GStreamer registry in
           # writable, isolated locations even when MSYS2 changes TEMP/TMP.
-          mkdir -p out/ci-ucrt64/tmp
-          export TMP="$(cygpath -m "$PWD/out/ci-ucrt64/tmp")"
+          mkdir -p "$AIRPLAY_CI_TEST_ROOT/tmp"
+          export TMP="$(cygpath -m "$AIRPLAY_CI_TEST_ROOT/tmp")"
           export TEMP="$TMP"
           export TMPDIR="$TMP"
-          export GST_REGISTRY="$(cygpath -m "$PWD/out/ci-ucrt64/gst-registry.bin")"
+          export GST_REGISTRY="$AIRPLAY_CI_TEST_ROOT/gst-registry.bin"
           # Scan plugins before entering the short per-test timeouts upstream.
           gst-inspect-1.0 appsrc > out/ci-ucrt64/gstreamer-appsrc.txt
           # Serial execution preserves existing shared startup/runtime fixtures.
