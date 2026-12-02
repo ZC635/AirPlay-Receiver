@@ -161,6 +161,7 @@ if(AIRPLAY_WITH_UXPLAY)
 
     add_executable(DnsParserSecurityTest mdns/DnsParserSecurityTest.cpp)
     target_link_libraries(DnsParserSecurityTest PRIVATE qmdnsengine Qt6::Test)
+    add_dependencies(DnsParserSecurityTest qmdns_runtime)
     add_test(NAME DnsParserSecurityTest COMMAND DnsParserSecurityTest)
 
     add_executable(MdnsServerAdapterTest platform/MdnsServerAdapterTest.cpp)
@@ -632,6 +633,7 @@ set(AIRPLAY_QT_TESTS
 )
 if(AIRPLAY_WITH_UXPLAY)
     list(APPEND AIRPLAY_QT_TESTS UxPlayDiscoveryTest MdnsServerAdapterTest VideoRendererLifecycleTest GstAppSinkFrameSourceTest GstSampleQueueTest RecordingMuxFeasibilityTest GstRecordingPipelineTest RecordingControllerTest RecordingSyntheticMp4Test)
+    list(APPEND AIRPLAY_QT_TESTS DnsParserSecurityTest)
 endif()
 foreach(AIRPLAY_QT_TEST IN LISTS AIRPLAY_QT_TESTS)
     set_tests_properties(${AIRPLAY_QT_TEST} PROPERTIES
