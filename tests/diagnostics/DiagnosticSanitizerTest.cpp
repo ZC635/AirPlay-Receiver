@@ -8,6 +8,9 @@ class DiagnosticSanitizerTest final : public QObject {
 private slots:
     void sensitiveTextNeverSurvives();
     void sensitiveTextNeverSurvives_data();
+    void windowsPathsAreCompletelyRedacted();
+    void qtWindowsPathsAndUrlsAreDistinguished();
+    void qtWindowsPathsAndUrlsAreDistinguished_data();
     void maskedAddressPreservesOnlyPrivatePrefixes();
     void controlCharactersAreEscaped();
     void sensitiveFieldNamesAreRejected();
@@ -36,6 +39,23 @@ void DiagnosticSanitizerTest::sensitiveTextNeverSurvives_data() {
     QTest::newRow("ipv6") << "fe80::abcd:1234:5678:9abc" << QStringList{"abcd", "1234"};
     QTest::newRow("path") << "C:\\Users\\Alice\\Videos\\capture.mp4"
                            << QStringList{"Alice", "capture.mp4"};
+    QTest::newRow("path-spaces")
+        << "Could not open C:\\Users\\Jane Smith\\Family Videos\\capture.mp4"
+        << QStringList{"Jane Smith", "Family Videos", "capture.mp4"};
+    QTest::newRow("path-delimiters")
+        << "C:\\Users\\Jane,Smith\\Family;Videos\\capture.mp4"
+        << QStringList{"Jane,Smith", "Family;Videos", "capture.mp4"};
+    QTest::newRow("path-unc")
+        << "Open \\\\media-server\\Jane Smith\\Family,Videos\\capture;final.mp4"
+        << QStringList{"media-server", "Jane Smith", "Family,Videos", "capture;final.mp4"};
+    QTest::newRow("path-extended")
+        << "Open \\\\?\\C:\\Users\\Jane Smith\\capture.mp4"
+        << QStringList{"Jane Smith", "capture.mp4"};
+    QTest::newRow("path-device") << "Read \\\\.\\Jane Smith Device"
+                                  << QStringList{"Jane Smith Device"};
+    QTest::newRow("path-single-quoted-apostrophe")
+        << "Open 'C:\\Users\\O'Brien\\capture.mp4' failed"
+        << QStringList{"O'Brien", "capture.mp4"};
     QTest::newRow("mac-device") << "AA:BB:CC:DD:EE:FF deviceid=11:22:33:44:55:66"
                                  << QStringList{"AA:BB", "11:22"};
     QTest::newRow("headers") << "Authorization: Bearer secret\r\nX-Session-ID: abc\nFAKE event"
@@ -54,6 +74,56 @@ void DiagnosticSanitizerTest::sensitiveTextNeverSurvives_data() {
         << "ecdh_secret:\ncafe" << QStringList{"ecdh_secret", "cafe"};
     QTest::newRow("keys") << "eiv=001122 ekey=aabbcc aeskey=deadbeef public_key=cafe"
                            << QStringList{"001122", "aabbcc", "deadbeef", "cafe"};
+}
+
+void DiagnosticSanitizerTest::windowsPathsAreCompletelyRedacted() {
+    QCOMPARE(DiagnosticSanitizer::sanitizeText(
+                 QStringLiteral("Open \"C:\\Users\\Jane Smith\\Family,Videos\\capture;final.mp4\" failed")),
+             QStringLiteral("Open [path] failed"));
+    QCOMPARE(DiagnosticSanitizer::sanitizeText(
+                 QStringLiteral("Open \"C:\\Users\\O'Brien\\capture.mp4\" failed")),
+             QStringLiteral("Open [path] failed"));
+    QCOMPARE(DiagnosticSanitizer::sanitizeText(
+                 QStringLiteral("Copy \"\\\\server\\Jane Smith\\source.mp4\" to "
+                                "\"\\\\?\\C:\\Family Videos\\copy.mp4\" failed")),
+             QStringLiteral("Copy [path] to [path] failed"));
+    QCOMPARE(DiagnosticSanitizer::sanitizeText(
+                 QStringLiteral("Could not remove recording lock file: "
+                                "C:\\Users\\Jane Smith\\Family,Videos\\capture;final.mp4")),
+             QStringLiteral("Could not remove recording lock file: [path]"));
+    QCOMPARE(DiagnosticSanitizer::sanitizeText(QStringLiteral("Decoder unavailable (error 5)")),
+             QStringLiteral("Decoder unavailable (error 5)"));
+}
+
+void DiagnosticSanitizerTest::qtWindowsPathsAndUrlsAreDistinguished() {
+    QFETCH(QString, input);
+    QFETCH(QString, expected);
+    QCOMPARE(DiagnosticSanitizer::sanitizeText(input), expected);
+}
+
+void DiagnosticSanitizerTest::qtWindowsPathsAndUrlsAreDistinguished_data() {
+    QTest::addColumn<QString>("input");
+    QTest::addColumn<QString>("expected");
+
+    QTest::newRow("unquoted-share")
+        << "Could not open //media-server/Team Recordings/capture,final.mp4"
+        << "Could not open [path]";
+    QTest::newRow("unquoted-share-at-start")
+        << "//media-server/Team Recordings/capture.mp4" << "[path]";
+    QTest::newRow("quoted-share")
+        << "Open \"//media-server/Team Recordings/capture.mp4\" failed"
+        << "Open [path] failed";
+    QTest::newRow("two-quoted-paths")
+        << "Copy \"//media-server/Team Recordings/source.mp4\" to \"C:/Team Recordings/copy.mp4\" failed"
+        << "Copy [path] to [path] failed";
+    QTest::newRow("unquoted-drive")
+        << "Could not open C:/Team Recordings/capture.mp4" << "Could not open [path]";
+    QTest::newRow("url-context")
+        << "Could not reach https://example.com/media//index: connection refused"
+        << "Could not reach https://example.com/media//index: connection refused";
+    QTest::newRow("url-and-path")
+        << "Could not download https://example.com/media to \"C:/Team Recordings/capture.mp4\": permission denied"
+        << "Could not download https://example.com/media to [path]: permission denied";
 }
 
 void DiagnosticSanitizerTest::maskedAddressPreservesOnlyPrivatePrefixes() {
