@@ -1,7 +1,9 @@
 #include <QtTest/QtTest>
 #include <QSignalSpy>
 #include <QImage>
+#include <QScopeGuard>
 #include <QStringList>
+#include <QThread>
 #include <functional>
 #include <memory>
 #include <utility>
@@ -225,6 +227,33 @@ private slots:
         QCOMPARE(spy.count(), 0);
     }
 
+    void rejectsTruncatedFrameBuffer() {
+        QByteArray pixels(16, Qt::Uninitialized);
+        FakeAppSinkFrameSource fakeSource;
+        fakeSource.setNextSample({pixels, 4, 4, 16, "RGBA"});
+
+        VideoFrameBridge bridge(&fakeSource);
+        QSignalSpy spy(&bridge, &VideoFrameBridge::frameReady);
+
+        bridge.processFrame();
+
+        QCOMPARE(spy.count(), 0);
+    }
+
+    void rejectsOversizedFrameDimensions() {
+        QByteArray pixels(4, Qt::Uninitialized);
+        FakeAppSinkFrameSource fakeSource;
+        fakeSource.setNextSample(
+            {pixels, VideoFrameLimits::MaxDimension + 1, 1, 4, "RGBA"});
+
+        VideoFrameBridge bridge(&fakeSource);
+        QSignalSpy spy(&bridge, &VideoFrameBridge::frameReady);
+
+        bridge.processFrame();
+
+        QCOMPARE(spy.count(), 0);
+    }
+
     void emittedFrameIsDeepCopy() {
         const int width = 4, height = 4, stride = width * 4;
         QByteArray pixels = makeRGBA(width, height, stride);
@@ -277,6 +306,31 @@ private slots:
         QImage frame = spy.at(0).at(0).value<QImage>();
         QCOMPARE(frame.width(), width);
         QCOMPARE(frame.height(), height);
+    }
+
+    void crossThreadBurstDeliversOnlyLatestFrame() {
+        const int width = 2, height = 2, stride = width * 4;
+        FakeAppSinkFrameSource fakeSource;
+        VideoFrameBridge bridge(&fakeSource);
+        QSignalSpy spy(&bridge, &VideoFrameBridge::frameReady);
+
+        const std::unique_ptr<QThread> producer(QThread::create([&] {
+            for (int value = 1; value <= 3; ++value) {
+                QByteArray pixels(stride * height, static_cast<char>(value));
+                fakeSource.setNextSample({pixels, width, height, stride, "RGBA"});
+                bridge.processFrame();
+            }
+        }));
+        producer->start();
+        const auto joinProducer = qScopeGuard([&] { producer->wait(); });
+        QVERIFY(producer->wait(1000));
+
+        QCOMPARE(spy.count(), 0);
+        QTRY_COMPARE_WITH_TIMEOUT(spy.count(), 1, 1000);
+        const QImage frame = spy.at(0).at(0).value<QImage>();
+        QCOMPARE(static_cast<int>(frame.constBits()[0]), 3);
+        QCoreApplication::processEvents();
+        QCOMPARE(spy.count(), 1);
     }
 
 };

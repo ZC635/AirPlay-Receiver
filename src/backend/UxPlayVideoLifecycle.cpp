@@ -184,7 +184,7 @@ void UxPlayVideoLifecycle::attachFrameBridge() {
     QObject::connect(m_bridge, &VideoFrameBridge::frameReady, this, [this](QImage frame) {
         m_options.observation->observe(VideoObservation::ReceiverQueued);
         if (m_frameCallback) m_frameCallback(frame);
-    }, Qt::QueuedConnection);
+    }, Qt::DirectConnection);
     gst_object_unref(appsink);
 }
 

@@ -102,6 +102,11 @@ std::optional<VideoFrameSample> GstAppSinkFrameSource::pullSample() {
         gst_sample_unref(sample);
         return std::nullopt;
     }
+    if (!VideoFrameLimits::dimensionsAreValid(width, height)) {
+        if (m_observation) m_observation->observe(VideoObservation::SourceRejected, "dimensions");
+        gst_sample_unref(sample);
+        return std::nullopt;
+    }
 
     GstMapInfo map;
     if (!gst_buffer_map(buffer, &map, GST_MAP_READ)) {
@@ -116,22 +121,22 @@ std::optional<VideoFrameSample> GstAppSinkFrameSource::pullSample() {
         bytesPerLine = meta->stride[0];
     }
 
-    if (bytesPerLine <= 0 || height <= 0) {
-        if (m_observation) m_observation->observe(VideoObservation::SourceRejected, "stride_or_height");
+    const auto needed = VideoFrameLimits::checkedByteCount(width, height, bytesPerLine);
+    if (!needed) {
+        if (m_observation) m_observation->observe(VideoObservation::SourceRejected, "frame_layout");
         gst_buffer_unmap(buffer, &map);
         gst_sample_unref(sample);
         return std::nullopt;
     }
 
-    const gint64 needed = static_cast<gint64>(bytesPerLine) * height;
-    if (needed <= 0 || needed > static_cast<gint64>(map.size)) {
+    if (static_cast<gsize>(*needed) > map.size) {
         if (m_observation) m_observation->observe(VideoObservation::SourceRejected, "buffer_size");
         gst_buffer_unmap(buffer, &map);
         gst_sample_unref(sample);
         return std::nullopt;
     }
 
-    const int dataSize = static_cast<int>(needed);
+    const int dataSize = static_cast<int>(*needed);
     QByteArray bytes(reinterpret_cast<const char *>(map.data), dataSize);
 
     gst_buffer_unmap(buffer, &map);
