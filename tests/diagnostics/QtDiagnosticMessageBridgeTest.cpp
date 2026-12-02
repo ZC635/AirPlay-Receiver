@@ -119,11 +119,16 @@ void QtDiagnosticMessageBridgeTest::bridgeRemovesDelimitedWindowsPath() {
         qWarning().noquote()
             << "Could not remove recording lock file: "
                "C:\\Users\\Jane Smith\\Family,Videos\\capture;final.mp4";
+        qWarning().noquote()
+            << "Could not remove recording lock file: "
+               "//media-server/Team Recordings/.airplay-recording-test.lock";
     }
     qInstallMessageHandler(original);
 
-    QCOMPARE(sink.events.size(), 1);
+    QCOMPARE(sink.events.size(), 2);
     QCOMPARE(sink.events.first().fields.value("message"),
+             QString("Could not remove recording lock file: [path]"));
+    QCOMPARE(sink.events.last().fields.value("message"),
              QString("Could not remove recording lock file: [path]"));
 }
 

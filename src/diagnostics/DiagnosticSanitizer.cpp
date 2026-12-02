@@ -93,9 +93,11 @@ QString DiagnosticSanitizer::sanitizeText(QStringView value) {
     }
 
     static const QRegularExpression quotedPath(
-        QStringLiteral(R"("(?:[A-Za-z]:[\\/]|\\\\)[^\r\n]*?")"));
+        QStringLiteral(R"("(?:[A-Za-z]:[\\/]|\\\\|//)[^"\r\n]*")"));
+    // Qt normalizes UNC paths to //server/share. Require a path boundary to
+    // keep URL schemes and slashes inside URLs from matching as path prefixes.
     static const QRegularExpression unquotedPath(
-        QStringLiteral(R"((?:[A-Za-z]:[\\/]|\\\\)[^\r\n]*)"));
+        QStringLiteral(R"((?:(?<![A-Za-z0-9+.-])[A-Za-z]:[\\/]|\\\\|(?<![^\s"'=(\[{,;])//)[^\r\n]*)"));
     static const QRegularExpression mac(
         QStringLiteral(R"(\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b)"));
     static const QRegularExpression headerValue(

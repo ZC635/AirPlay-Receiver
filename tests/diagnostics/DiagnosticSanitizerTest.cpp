@@ -9,6 +9,8 @@ private slots:
     void sensitiveTextNeverSurvives();
     void sensitiveTextNeverSurvives_data();
     void windowsPathsAreCompletelyRedacted();
+    void qtWindowsPathsAndUrlsAreDistinguished();
+    void qtWindowsPathsAndUrlsAreDistinguished_data();
     void maskedAddressPreservesOnlyPrivatePrefixes();
     void controlCharactersAreEscaped();
     void sensitiveFieldNamesAreRejected();
@@ -91,6 +93,37 @@ void DiagnosticSanitizerTest::windowsPathsAreCompletelyRedacted() {
              QStringLiteral("Could not remove recording lock file: [path]"));
     QCOMPARE(DiagnosticSanitizer::sanitizeText(QStringLiteral("Decoder unavailable (error 5)")),
              QStringLiteral("Decoder unavailable (error 5)"));
+}
+
+void DiagnosticSanitizerTest::qtWindowsPathsAndUrlsAreDistinguished() {
+    QFETCH(QString, input);
+    QFETCH(QString, expected);
+    QCOMPARE(DiagnosticSanitizer::sanitizeText(input), expected);
+}
+
+void DiagnosticSanitizerTest::qtWindowsPathsAndUrlsAreDistinguished_data() {
+    QTest::addColumn<QString>("input");
+    QTest::addColumn<QString>("expected");
+
+    QTest::newRow("unquoted-share")
+        << "Could not open //media-server/Team Recordings/capture,final.mp4"
+        << "Could not open [path]";
+    QTest::newRow("unquoted-share-at-start")
+        << "//media-server/Team Recordings/capture.mp4" << "[path]";
+    QTest::newRow("quoted-share")
+        << "Open \"//media-server/Team Recordings/capture.mp4\" failed"
+        << "Open [path] failed";
+    QTest::newRow("two-quoted-paths")
+        << "Copy \"//media-server/Team Recordings/source.mp4\" to \"C:/Team Recordings/copy.mp4\" failed"
+        << "Copy [path] to [path] failed";
+    QTest::newRow("unquoted-drive")
+        << "Could not open C:/Team Recordings/capture.mp4" << "Could not open [path]";
+    QTest::newRow("url-context")
+        << "Could not reach https://example.com/media//index: connection refused"
+        << "Could not reach https://example.com/media//index: connection refused";
+    QTest::newRow("url-and-path")
+        << "Could not download https://example.com/media to \"C:/Team Recordings/capture.mp4\": permission denied"
+        << "Could not download https://example.com/media to [path]: permission denied";
 }
 
 void DiagnosticSanitizerTest::maskedAddressPreservesOnlyPrivatePrefixes() {
